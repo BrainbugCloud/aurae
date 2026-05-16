@@ -22,7 +22,6 @@ use tracing::info;
 
 // TODO https://github.com/aurae-runtime/aurae/issues/199 &&
 //      aurae.io/signals, which is more accurate
-// TODO nested auraed should proxy (bus) POSIX signals to child executables
 
 macro_rules! do_free {
     (
