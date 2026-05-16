@@ -17,6 +17,7 @@ use super::{
     Executable, ExecutableName, ExecutableSpec, ExecutablesError, Result,
 };
 use nix::libc;
+use nix::sys::signal::{Signal, killpg};
 use std::{collections::HashMap, process::ExitStatus};
 use tracing::warn;
 
@@ -121,6 +122,21 @@ impl Executables {
                 executable_name: executable_name.clone(),
                 source: e,
             }),
+        }
+    }
+
+    /// Send `signal` to the process group of every running executable.
+    /// Best-effort fan-out; per-executable errors are logged, not returned.
+    pub fn signal_all(&self, signal: Signal) {
+        for exe in self.cache.values() {
+            if let Some(pid) = exe.pid()
+                && let Err(e) = killpg(pid, signal)
+            {
+                warn!(
+                    "signal_all: killpg({pid}, {signal:?}) for {:?} failed: {e}",
+                    exe.name
+                );
+            }
         }
     }
 
@@ -243,6 +259,77 @@ mod tests {
             matches!(err, ExecutablesError::ExecutableNotFound { .. }),
             "expected ExecutableNotFound after eviction, got {err:?}"
         );
+    }
+
+    /// `signal_all` must deliver the chosen signal to each running
+    /// executable's process group. With no trap installed in the child,
+    /// SIGTERM's default disposition (terminate) takes effect; we poll
+    /// /proc/<pid>/status for State:Z to confirm termination and then
+    /// reap via stop(), accepting either Signaled(SIGTERM) or the
+    /// ExecutableAlreadyExited cleanup path depending on timing.
+    #[tokio::test]
+    async fn signal_all_forwards_to_each_executable_pgroup() {
+        let mut executables = Executables::default();
+        let exe_name = ExecutableName::new(format!(
+            "unit-test-signal-all-{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        let pid = executables
+            .start(
+                spec_with_command(&exe_name, "exec sleep 60"),
+                None,
+                None,
+            )
+            .expect("start executable")
+            .pid()
+            .expect("captured pid")
+            .as_raw();
+
+        executables.signal_all(Signal::SIGTERM);
+
+        // Wait for the leader to actually exit. We can't rely on /proc/<pid>
+        // disappearing because tokio still holds a Child handle and Linux
+        // keeps the pid until reaped. Instead poll /proc/<pid>/status for
+        // State: Z (zombie) — the kernel sets that as soon as the process
+        // terminates, before reap.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(status) =
+                std::fs::read_to_string(format!("/proc/{pid}/status"))
+            {
+                if status.lines().any(|l| {
+                    l.starts_with("State:") && l.contains('Z')
+                }) {
+                    exited = true;
+                    break;
+                }
+            } else {
+                // /proc entry gone — also acceptable (already reaped)
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            exited,
+            "expected pid {pid} to exit after SIGTERM via signal_all"
+        );
+
+        // Cleanup: stop() reaps and evicts. The leader is already gone, so
+        // either Ok(Signaled(SIGTERM)) (raced ahead of the cache eviction)
+        // or ExecutableAlreadyExited is acceptable.
+        match executables.stop(&exe_name).await {
+            Ok(status) => assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "expected SIGTERM exit, got {status:?}"
+            ),
+            Err(ExecutablesError::ExecutableAlreadyExited { .. }) => {}
+            Err(e) => panic!("unexpected stop error: {e:?}"),
+        }
     }
 
     /// Stopping a name that was never inserted must return ExecutableNotFound,

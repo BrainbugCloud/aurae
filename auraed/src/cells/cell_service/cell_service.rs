@@ -27,6 +27,7 @@ use crate::{cells::cell_service::cells::CellsError, observe::ObserveService};
 use ::validation::ValidatedType;
 use backoff::backoff::Backoff;
 use client::{Client, ClientError, cells::cell_service::CellServiceClient};
+use nix::sys::signal::Signal;
 use proto::{
     cells::{
         Cell, CellGraphNode, CellServiceAllocateRequest,
@@ -349,6 +350,15 @@ impl CellService {
         // Broadcast a stop signal to all executables
         executables.broadcast_stop().await;
         Ok(())
+    }
+
+    /// Forward `signal` to the process group of every running executable.
+    /// Best-effort; errors are logged. Used by graceful shutdown to give
+    /// children a chance to exit cleanly before the SIGKILL cascade.
+    #[tracing::instrument(skip(self))]
+    pub(crate) async fn signal_all(&self, signal: Signal) {
+        let executables = self.executables.lock().await;
+        executables.signal_all(signal);
     }
 
     #[tracing::instrument(skip(self))]
