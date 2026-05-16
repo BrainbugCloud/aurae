@@ -13,7 +13,10 @@
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
 
-use crate::{VmService, cells::CellService, discovery::DiscoveryService};
+use crate::{
+    VmService, cells::CellService, discovery::DiscoveryService,
+    init::sigchld_reaper,
+};
 use nix::sys::signal::Signal;
 use proto::{
     cells::cell_service_server::CellServiceServer,
@@ -129,6 +132,12 @@ impl GracefulShutdown {
                 "Attempt to free all VMs on terminate resulted in error: {e}"
             )
         }
+
+        // Final sweep: any orphan that became a zombie between the last
+        // reaper wake and now (e.g. a grandchild that exited while
+        // free_all was running) won't fire SIGCHLD again before exit.
+        // Drain them so the namespace dies cleanly.
+        sigchld_reaper::reap_all();
     }
 }
 
