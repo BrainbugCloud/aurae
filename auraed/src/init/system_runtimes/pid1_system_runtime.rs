@@ -19,8 +19,10 @@ use crate::init::{
     fs::{CGROUP_MNT_FLAGS, CHMOD_0755, COMMON_MNT_FLAGS, FsError, MountSpec},
     logging, network,
     power::spawn_thread_power_button_listener,
+    sigchld_reaper,
     system_runtimes::create_tcp_socket_stream,
 };
+use anyhow::anyhow;
 use nix::{
     mount::MsFlags,
     unistd::{mkdir, symlinkat},
@@ -67,6 +69,17 @@ impl SystemRuntime for Pid1SystemRuntime {
         // Initialize the PID 1 logger
         logging::init(verbose, false)?;
         info!("Running as pid 1");
+
+        // Reap orphans reparented to us before any child is spawned.
+        // Must happen before mounting /proc etc., none of which fork.
+        sigchld_reaper::set_child_subreaper().map_err(|e| {
+            SystemRuntimeError::Other(anyhow!(
+                "pid1: set_child_subreaper failed: {e}"
+            ))
+        })?;
+        sigchld_reaper::spawn_reaper_task()?;
+        info!("Registered child subreaper and SIGCHLD reaper");
+
         trace!("Configure filesystem");
 
         mkdir("/dev/pts", *CHMOD_0755).map_err(FsError::FileCreationFailure)?;

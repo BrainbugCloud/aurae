@@ -30,6 +30,7 @@ mod fs;
 mod logging;
 mod network;
 mod power;
+pub(crate) mod sigchld_reaper;
 mod system_runtimes;
 
 const BANNER: &str = "
