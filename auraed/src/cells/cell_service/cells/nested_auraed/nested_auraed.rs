@@ -19,7 +19,7 @@ use client::AuraeSocket;
 use clone3::Flags;
 use nix::{
     errno::Errno,
-    libc::SIGCHLD,
+    libc::{self, SIGCHLD},
     sys::{
         signal::{Signal, Signal::SIGKILL, Signal::SIGTERM},
         wait::{WaitStatus, waitpid},
@@ -154,8 +154,24 @@ impl NestedAuraed {
                 };
 
                 let e = command.exec();
-                error!("Unexpected exit from child command: {e:#?}");
-                Err(e)
+                // exec only returns on failure (including a failing
+                // pre_exec hook). We are the cloned child of a
+                // multithreaded daemon: unwinding into the parent's
+                // cloned stack would leave a duplicate auraed running
+                // (cloned gRPC listener, cloned runtime state). Report
+                // and die, never return.
+                //
+                // The error! is best-effort: allocating in the tracing
+                // path of a freshly cloned multithreaded process is not
+                // strictly async-signal-safe, but tini/dumb-init make
+                // the same diagnosability trade-off.
+                error!("exec of nested auraed failed: {e:#?}");
+                // SAFETY: _exit is async-signal-safe and terminates the
+                // child immediately. We deliberately avoid
+                // std::process::exit — atexit handlers and destructors
+                // belong to the parent's cloned state. 127 is the
+                // shell/init convention for exec failure.
+                unsafe { libc::_exit(127) }
             }
             pid => {
                 // parent
@@ -256,5 +272,111 @@ impl NestedAuraed {
 
     pub fn pid(&self) -> Pid {
         Pid::from_raw(self.process.pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AURAED_RUNTIME, AuraedPath, AuraedRuntime};
+    use test_helpers::*;
+
+    /// Marker env var used to run the body of
+    /// [exec_failure_child_exits_127_and_leaves_no_duplicate] in a fresh
+    /// process (see the comment in the test).
+    const F2_HELPER_ENV: &str = "AURAE_TEST_F2_EXEC_FAILURE_HELPER";
+
+    /// F2 regression: when the clone3 child fails to exec (bogus auraed
+    /// path), it must `_exit(127)` instead of unwinding into the parent's
+    /// cloned stack, which would leave a duplicate auraed running.
+    #[test]
+    fn exec_failure_child_exits_127_and_leaves_no_duplicate() {
+        skip_if_not_root!("exec_failure_child_exits_127_and_leaves_no_duplicate");
+        // Docker's seccomp security profile (https://docs.docker.com/engine/security/seccomp/) blocks clone
+        skip_if_seccomp!("exec_failure_child_exits_127_and_leaves_no_duplicate");
+
+        if std::env::var(F2_HELPER_ENV).is_ok() {
+            exec_failure_helper_body();
+            return;
+        }
+
+        // AURAED_RUNTIME is a process-wide OnceCell and this test needs a
+        // bogus auraed path, which would poison the runtime for other
+        // tests in this binary (e.g. cell.rs::test_cant_unfree). Re-run
+        // just this test in a fresh process where setting the bogus
+        // runtime is safe.
+        let exe = std::env::current_exe().expect("current test binary");
+        // module_path!() includes the crate name; libtest names do not.
+        let test_name = format!(
+            "{}::exec_failure_child_exits_127_and_leaves_no_duplicate",
+            module_path!().split_once("::").expect("crate-prefixed path").1
+        );
+        let status = std::process::Command::new(exe)
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(F2_HELPER_ENV, "1")
+            .status()
+            .expect("spawn helper test process");
+        assert!(
+            status.success(),
+            "helper test process reported failure: {status:?}"
+        );
+    }
+
+    fn exec_failure_helper_body() {
+        let bogus_auraed =
+            format!("/nonexistent/auraed-{}", uuid::Uuid::new_v4());
+        let runtime_dir = std::env::temp_dir()
+            .join(format!("aurae-test-f2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        AURAED_RUNTIME
+            .set(AuraedRuntime {
+                auraed: AuraedPath::from_path(&bogus_auraed),
+                runtime_dir: runtime_dir.clone(),
+                ..Default::default()
+            })
+            .expect("AURAED_RUNTIME must be unset in the fresh helper process");
+
+        // clone3 itself succeeds; only the child's exec fails. With
+        // CLONE_VFORK we resume once the child execs or exits, so on
+        // return the child has already died (or, pre-fix, unwound and
+        // kept running as a duplicate — in which case new() in that
+        // duplicate returns Err and this expect panics there).
+        let mut nested = NestedAuraed::new(
+            "f2-exec-failure".to_string(),
+            IsolationControls::default(),
+        )
+        .expect("clone succeeds; only the child's exec fails");
+
+        // The child must have _exit(127)ed; kill() on the zombie is a
+        // no-op signal followed by the reap of the recorded status.
+        let status = nested.kill().expect("reap the exec-failed child");
+        assert_eq!(
+            status.code(),
+            Some(127),
+            "exec failure must surface as _exit(127), got {status:?}"
+        );
+
+        // No running process may carry our unique socket path (a real
+        // nested auraed would have it in argv; the exec-failed child is
+        // gone).
+        let marker = runtime_dir.to_string_lossy().to_string();
+        let duplicates: Vec<String> = std::fs::read_dir("/proc")
+            .expect("read /proc")
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+                let cmdline =
+                    std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                        .ok()?;
+                (cmdline.contains(&marker)).then(|| format!("{pid}: {cmdline}"))
+            })
+            .collect();
+        assert!(
+            duplicates.is_empty(),
+            "no process may run with the cell's socket path after a failed \
+             exec, found: {duplicates:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&runtime_dir);
     }
 }
