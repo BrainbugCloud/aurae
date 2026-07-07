@@ -276,11 +276,7 @@ mod tests {
         ));
 
         let pid = executables
-            .start(
-                spec_with_command(&exe_name, "exec sleep 60"),
-                None,
-                None,
-            )
+            .start(spec_with_command(&exe_name, "exec sleep 60"), None, None)
             .expect("start executable")
             .pid()
             .expect("captured pid")
@@ -300,9 +296,10 @@ mod tests {
             if let Ok(status) =
                 std::fs::read_to_string(format!("/proc/{pid}/status"))
             {
-                if status.lines().any(|l| {
-                    l.starts_with("State:") && l.contains('Z')
-                }) {
+                if status
+                    .lines()
+                    .any(|l| l.starts_with("State:") && l.contains('Z'))
+                {
                     exited = true;
                     break;
                 }
@@ -330,6 +327,70 @@ mod tests {
             Err(ExecutablesError::ExecutableAlreadyExited { .. }) => {}
             Err(e) => panic!("unexpected stop error: {e:?}"),
         }
+    }
+
+    /// F1 regression (review Conflict 1): with the global reaper
+    /// sweeping — as it does in the Pid1/Cell/Container contexts — a
+    /// self-exited executable's real exit status must still come back
+    /// from stop(). Before the pid registry, reap_all() consumed the
+    /// zombie first and stop() degraded to ExecutableAlreadyExited via
+    /// ECHILD. reap_all() is invoked directly at the worst moment (the
+    /// child is a zombie, not yet waited on) to make the race
+    /// deterministic.
+    #[tokio::test]
+    async fn stop_after_natural_exit_with_reaper_sweep_returns_real_status() {
+        let mut executables = Executables::default();
+        let exe_name = ExecutableName::new(format!(
+            "unit-test-reaper-race-{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        let pid = executables
+            .start(spec_with_command(&exe_name, "true"), None, None)
+            .expect("start executable")
+            .pid()
+            .expect("captured pid")
+            .as_raw();
+
+        // Wait for the leader to become a zombie (State: Z) — its status
+        // is now up for grabs between reap_all and stop().
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let Ok(status) =
+                std::fs::read_to_string(format!("/proc/{pid}/status"))
+            else {
+                panic!(
+                    "/proc/{pid} vanished: zombie was reaped by someone \
+                     other than its owner"
+                );
+            };
+            if status
+                .lines()
+                .any(|l| l.starts_with("State:") && l.contains('Z'))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid {pid} did not exit within 5s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Simulate the SIGCHLD reaper waking now: it must skip this
+        // registered pid.
+        crate::init::sigchld_reaper::reap_all();
+
+        let status = executables.stop(&exe_name).await.expect(
+            "stop must return the real exit status, not \
+                     ExecutableAlreadyExited: the reaper must not have \
+                     consumed it",
+        );
+        assert!(
+            status.success(),
+            "expected the real exit status of `true`, got {status:?}"
+        );
     }
 
     /// Stopping a name that was never inserted must return ExecutableNotFound,

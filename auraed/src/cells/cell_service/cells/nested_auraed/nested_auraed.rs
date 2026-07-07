@@ -15,6 +15,7 @@
 
 use super::isolation_controls::{Isolation, IsolationControls};
 use crate::AURAED_RUNTIME;
+use crate::pid_registry::{self, ManagedPid};
 use client::AuraeSocket;
 use clone3::Flags;
 use nix::{
@@ -37,6 +38,9 @@ use tracing::{error, info, trace};
 #[derive(Debug)]
 pub struct NestedAuraed {
     process: procfs::process::Process,
+    // Shields the nested auraed's exit status from the global SIGCHLD
+    // reaper until wait() consumes it (or this struct is dropped).
+    managed_pid: Option<ManagedPid>,
     #[allow(unused)]
     pidfd: i32,
     #[allow(unused)]
@@ -139,49 +143,60 @@ impl NestedAuraed {
             let _ = clone.flag_newuts();
         }
 
-        // Execute the clone system call and create the new process with the relevant namespaces.
-        match unsafe { clone.call() }? {
-            0 => {
-                // child
-                let command = {
-                    unsafe {
-                        command.pre_exec(move || {
-                            isolation.isolate_process(&iso_ctl)?;
-                            isolation.isolate_network(&iso_ctl)?;
-                            Ok(())
-                        })
-                    }
-                };
+        // Execute the clone system call and create the new process with
+        // the relevant namespaces. The pid is registered atomically with
+        // the clone (the reaper's sweep takes the same lock), so the
+        // global SIGCHLD reaper can never steal the exit status wait()
+        // depends on — not even from a child that dies immediately.
+        // CLONE_VFORK suspends us until the child execs or dies, so the
+        // registry lock is held across exec latency — bounded, and the
+        // cloned child never touches the lock.
+        let child_iso_ctl = iso_ctl.clone();
+        let (pid, managed_pid) = pid_registry::register_spawn(
+            || match unsafe { clone.call() }? {
+                0 => {
+                    // child
+                    let command = {
+                        unsafe {
+                            command.pre_exec(move || {
+                                isolation.isolate_process(&child_iso_ctl)?;
+                                isolation.isolate_network(&child_iso_ctl)?;
+                                Ok(())
+                            })
+                        }
+                    };
 
-                let e = command.exec();
-                // exec only returns on failure (including a failing
-                // pre_exec hook). We are the cloned child of a
-                // multithreaded daemon: unwinding into the parent's
-                // cloned stack would leave a duplicate auraed running
-                // (cloned gRPC listener, cloned runtime state). Report
-                // and die, never return.
-                //
-                // The error! is best-effort: allocating in the tracing
-                // path of a freshly cloned multithreaded process is not
-                // strictly async-signal-safe, but tini/dumb-init make
-                // the same diagnosability trade-off.
-                error!("exec of nested auraed failed: {e:#?}");
-                // SAFETY: _exit is async-signal-safe and terminates the
-                // child immediately. We deliberately avoid
-                // std::process::exit — atexit handlers and destructors
-                // belong to the parent's cloned state. 127 is the
-                // shell/init convention for exec failure.
-                unsafe { libc::_exit(127) }
-            }
-            pid => {
-                // parent
-                info!("Nested auraed running with host pid {}", pid.clone());
-                let process = procfs::process::Process::new(pid)
-                    .map_err(io::Error::other)?;
+                    let e = command.exec();
+                    // exec only returns on failure (including a failing
+                    // pre_exec hook). We are the cloned child of a
+                    // multithreaded daemon: unwinding into the parent's
+                    // cloned stack would leave a duplicate auraed running
+                    // (cloned gRPC listener, cloned runtime state). Report
+                    // and die, never return.
+                    //
+                    // The error! is best-effort: allocating in the tracing
+                    // path of a freshly cloned multithreaded process is not
+                    // strictly async-signal-safe, but tini/dumb-init make
+                    // the same diagnosability trade-off.
+                    error!("exec of nested auraed failed: {e:#?}");
+                    // SAFETY: _exit is async-signal-safe and terminates the
+                    // child immediately. We deliberately avoid
+                    // std::process::exit — atexit handlers and destructors
+                    // belong to the parent's cloned state. 127 is the
+                    // shell/init convention for exec failure.
+                    unsafe { libc::_exit(127) }
+                }
+                pid => Ok::<_, io::Error>(pid),
+            },
+            |pid| Some(Pid::from_raw(*pid)),
+        )?;
 
-                Ok(Self { process, pidfd, iso_ctl, client_socket })
-            }
-        }
+        // parent
+        info!("Nested auraed running with host pid {}", pid.clone());
+        let process =
+            procfs::process::Process::new(pid).map_err(io::Error::other)?;
+
+        Ok(Self { process, managed_pid, pidfd, iso_ctl, client_socket })
     }
 
     /// Sends a graceful shutdown signal to the nested process.
@@ -216,9 +231,23 @@ impl NestedAuraed {
             match waitpid(pid, None) {
                 Ok(status) => break status,
                 Err(Errno::EINTR) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if e == Errno::ECHILD {
+                        // The status was consumed elsewhere; the pid is
+                        // no longer ours to track — evict it so the
+                        // reaper doesn't skip a recycled pid.
+                        self.managed_pid = None;
+                    }
+                    return Err(e.into());
+                }
             }
         };
+
+        if matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+            // We consumed the terminal status: the kernel may recycle
+            // the pid now, so it must leave the registry immediately.
+            self.managed_pid = None;
+        }
 
         let exit_status = match status {
             WaitStatus::Exited(_, code) => {
@@ -291,9 +320,13 @@ mod tests {
     /// cloned stack, which would leave a duplicate auraed running.
     #[test]
     fn exec_failure_child_exits_127_and_leaves_no_duplicate() {
-        skip_if_not_root!("exec_failure_child_exits_127_and_leaves_no_duplicate");
+        skip_if_not_root!(
+            "exec_failure_child_exits_127_and_leaves_no_duplicate"
+        );
         // Docker's seccomp security profile (https://docs.docker.com/engine/security/seccomp/) blocks clone
-        skip_if_seccomp!("exec_failure_child_exits_127_and_leaves_no_duplicate");
+        skip_if_seccomp!(
+            "exec_failure_child_exits_127_and_leaves_no_duplicate"
+        );
 
         if std::env::var(F2_HELPER_ENV).is_ok() {
             exec_failure_helper_body();
@@ -311,11 +344,21 @@ mod tests {
             "{}::exec_failure_child_exits_127_and_leaves_no_duplicate",
             module_path!().split_once("::").expect("crate-prefixed path").1
         );
-        let status = std::process::Command::new(exe)
-            .args(["--exact", &test_name, "--nocapture"])
-            .env(F2_HELPER_ENV, "1")
-            .status()
-            .expect("spawn helper test process");
+        // register_spawn (not a plain .status()) so the reaper task
+        // another test may have installed in this binary cannot steal
+        // the helper's exit status while it runs.
+        let (mut helper, guard) = pid_registry::register_spawn(
+            || {
+                std::process::Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(F2_HELPER_ENV, "1")
+                    .spawn()
+            },
+            |child| Some(Pid::from_raw(child.id() as i32)),
+        )
+        .expect("spawn helper test process");
+        let status = helper.wait().expect("wait for helper test process");
+        drop(guard);
         assert!(
             status.success(),
             "helper test process reported failure: {status:?}"

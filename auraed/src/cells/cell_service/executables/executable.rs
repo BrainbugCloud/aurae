@@ -14,6 +14,7 @@
 \* -------------------------------------------------------------------------- */
 use super::{ExecutableName, ExecutableSpec};
 use crate::logging::log_channel::LogChannel;
+use crate::pid_registry::{self, ManagedPid};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use std::{
@@ -38,6 +39,9 @@ pub struct Executable {
     // Captured at spawn so killpg targets the right group even after Tokio
     // internally reaps the leader (which clears `Child::id()`).
     pid: Option<Pid>,
+    // Shields the child's exit status from the global SIGCHLD reaper
+    // until it is consumed in kill() (or this executable is dropped).
+    managed_pid: Option<ManagedPid>,
 }
 
 #[derive(Debug)]
@@ -63,7 +67,15 @@ impl Executable {
         let state = ExecutableState::Init { command };
         let stdout = LogChannel::new(format!("{name}::stdout"));
         let stderr = LogChannel::new(format!("{name}::stderr"));
-        Self { name, description, stdout, stderr, state, pid: None }
+        Self {
+            name,
+            description,
+            stdout,
+            stderr,
+            state,
+            pid: None,
+            managed_pid: None,
+        }
     }
 
     /// Starts the underlying process.
@@ -90,8 +102,15 @@ impl Executable {
         if let Some(gid) = gid {
             command = command.gid(gid);
         }
-        let mut child = command.spawn()?;
+        // Register the pid atomically with spawn so the global reaper
+        // cannot steal the exit status of a child that dies instantly
+        // (tokio's child.wait() in kill() must observe the real status).
+        let (mut child, managed_pid) = pid_registry::register_spawn(
+            || command.spawn(),
+            |child| child.id().map(|id| Pid::from_raw(id as i32)),
+        )?;
         self.pid = child.id().map(|id| Pid::from_raw(id as i32));
+        self.managed_pid = managed_pid;
 
         let log_channel = self.stdout.clone();
         let stdout = child.stdout.take().expect("stdout");
@@ -164,7 +183,14 @@ impl Executable {
                 // Always reap and join the reader tasks, even if killpg
                 // failed — otherwise the Child stays un-awaited and the
                 // stdout/stderr handles leak until their pipes close.
-                let exit_status = child.wait().await?;
+                let wait_result = child.wait().await;
+                // Status consumed (or ECHILD — no longer our child either
+                // way): the kernel may recycle the pid now, so it must
+                // leave the registry immediately. A stale entry would make
+                // the reaper skip an unrelated future orphan that got the
+                // same pid.
+                self.managed_pid = None;
+                let exit_status = wait_result?;
                 let _ = tokio::join!(stdout, stderr);
                 self.state = ExecutableState::Stopped(exit_status);
                 killpg_result?;

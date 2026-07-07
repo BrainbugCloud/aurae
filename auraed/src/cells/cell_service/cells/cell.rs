@@ -286,4 +286,69 @@ mod tests {
         cell.allocate().expect("failed to allocate 2");
         assert!(matches!(cell.state, CellState::Freed));
     }
+
+    /// F1 regression (review Conflict 2): if the nested auraed dies and
+    /// the global reaper sweeps before Cell::free runs, free() must
+    /// still succeed — pre-registry, the sweep consumed the exit status,
+    /// NestedAuraed::wait got ECHILD, and do_free! bailed out before
+    /// cgroup.delete(), leaking the cgroup with the cell stuck in
+    /// Allocated. reap_all() is invoked directly at the worst moment
+    /// (nested auraed is a zombie) to make the race deterministic.
+    #[test]
+    fn test_free_succeeds_after_reaper_sweep_on_dead_nested_auraed() {
+        skip_if_not_root!(
+            "test_free_succeeds_after_reaper_sweep_on_dead_nested_auraed"
+        );
+        // Docker's seccomp security profile (https://docs.docker.com/engine/security/seccomp/) blocks clone
+        skip_if_seccomp!(
+            "test_free_succeeds_after_reaper_sweep_on_dead_nested_auraed"
+        );
+
+        let _ = AURAED_RUNTIME.set(AuraedRuntime::default());
+
+        let cell_name = CellName::random_for_tests();
+        let mut cell = Cell::new(cell_name, CellSpec::new_for_tests());
+        cell.allocate().expect("failed to allocate");
+
+        let CellState::Allocated { nested_auraed, .. } = &cell.state else {
+            panic!("cell must be allocated");
+        };
+        let pid = nested_auraed.pid();
+
+        // Kill the nested auraed out-of-band and wait until it is a
+        // zombie — its exit status is now up for grabs between the
+        // reaper and NestedAuraed::wait.
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL)
+            .expect("SIGKILL nested auraed");
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .expect("nested auraed reaped before its owner ran");
+            let state = stat
+                .rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start())
+                .and_then(|rest| rest.chars().next());
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nested auraed {pid} did not become a zombie within 5s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Simulate the SIGCHLD reaper waking now: it must skip the
+        // registered nested auraed.
+        crate::init::sigchld_reaper::reap_all();
+
+        // free() must collect the real status and delete the cgroup —
+        // not fail with FailedToKillCellChildren on a stolen status.
+        cell.free().expect(
+            "free must succeed after a reaper sweep: the reaper must not \
+             steal the nested auraed's exit status",
+        );
+        assert!(matches!(cell.state, CellState::Freed));
+    }
 }
