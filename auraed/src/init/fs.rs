@@ -58,6 +58,30 @@ pub(crate) struct MountSpec {
 }
 
 impl MountSpec {
+    /// Overlay `target` with a writable upper layer while keeping the
+    /// read-only lower layer visible. `data` carries the
+    /// `lowerdir=..,upperdir=..,workdir=..` options; the upper and work
+    /// directories must live on a writable (tmpfs) filesystem.
+    pub fn overlay(target: &'static str, data: &'static str) -> MountSpec {
+        MountSpec {
+            source: Some("overlay"),
+            target,
+            fstype: Some("overlay"),
+            flags: MsFlags::empty(),
+            data: Some(data),
+        }
+    }
+
+    /// Mount, downgrading failure to a logged error. For mounts that are
+    /// mandatory on the immutable (squashfs) image but expected to fail
+    /// on a mutable dev rootfs — PID 1 must come up either way.
+    pub fn mount_best_effort(self) {
+        let target = self.target;
+        if let Err(e) = self.mount() {
+            error!("Continuing init without mount on {target}: {e}");
+        }
+    }
+
     pub fn mount(self) -> Result<(), FsError> {
         info!("Mounting {}", self.target);
 

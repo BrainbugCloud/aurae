@@ -25,6 +25,8 @@ cri_version   =  release-1.26
 clh_version   =  30.0
 vm_kernel     =  6.1.6
 vm_image      =  https://cloud-images.ubuntu.com/focal/current/focal-server-cloudimg-amd64.img
+os_dir        =  /var/lib/aurae/os
+gitrev        =  $(shell git describe --always --dirty)
 ifeq ($(uid), 0)
 root_cargo    =  $(cargo)
 else
@@ -399,6 +401,39 @@ prepare-image:
 	cp -v ./target/x86_64-unknown-linux-musl/debug/auraed /mnt/lib/auraed/
 	ln -sf ../lib/auraed/auraed /mnt/sbin/init
 	umount /mnt
+
+#------------------------------------------------------------------------------#
+
+# SBC (Raspberry Pi 4) commands
+
+.PHONY: pki-check
+pki-check: ## Fail fast if PKI material is missing (generate with 'make pki')
+	@test -f /etc/aurae/pki/server.key || \
+		{ echo "Missing /etc/aurae/pki/server.key. Run 'make pki' first."; exit 1; }
+
+.PHONY: musl-aarch64
+musl-aarch64:
+	rustup target list | grep -qc 'aarch64-unknown-linux-musl (installed)' || \
+		rustup target add aarch64-unknown-linux-musl
+
+ifneq ($(uname_m), aarch64)
+sbc_cross_env = CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
+	CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
+endif
+
+.PHONY: sbc-prepare
+sbc-prepare: ## Build the ARM64 guest kernel, U-Boot, and RPi firmware for the SBC image
+	./images/sbc/prepare.sh $(os_dir)
+
+.PHONY: sbc-image
+sbc-image: musl-aarch64 pki-check ebpf ## Build the immutable SBC (Raspberry Pi 4) disk image
+	$(sbc_cross_env) $(cargo) build --target aarch64-unknown-linux-musl -p auraed --locked --release
+	./images/sbc/mkrootfs-sbc.sh $(os_dir)
+
+.PHONY: sbc-write
+sbc-write: ## Write the SBC image to an SD card (requires SDCARD=/dev/sdX)
+	@test -n "$(SDCARD)" || { echo "Usage: make sbc-write SDCARD=/dev/sdX"; exit 1; }
+	sudo dd if=$(os_dir)/aurae-sbc-$(gitrev).img of=$(SDCARD) bs=4M conv=fsync status=progress
 
 #------------------------------------------------------------------------------#
 

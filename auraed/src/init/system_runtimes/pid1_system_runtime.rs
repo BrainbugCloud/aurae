@@ -113,6 +113,52 @@ impl SystemRuntime for Pid1SystemRuntime {
         }
         .mount()?;
 
+        // On the immutable (squashfs) OS images every mutable path is
+        // RAM-backed: plain tmpfs on /tmp, a tmpfs backing store on
+        // /ephemeral, and overlays that keep the baked-in /etc (PKI) and
+        // /var (eBPF probes) visible underneath. Best-effort: on a
+        // mutable dev rootfs the mount points may be missing or busy.
+        MountSpec {
+            source: Some("tmpfs"),
+            target: "/tmp",
+            fstype: Some("tmpfs"),
+            flags: MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            data: Some("mode=1777"),
+        }
+        .mount_best_effort();
+
+        MountSpec {
+            source: Some("tmpfs"),
+            target: "/ephemeral",
+            fstype: Some("tmpfs"),
+            flags: MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            data: Some("mode=0755"),
+        }
+        .mount_best_effort();
+
+        for dir in [
+            "/ephemeral/etc/upper",
+            "/ephemeral/etc/work",
+            "/ephemeral/var/upper",
+            "/ephemeral/var/work",
+        ] {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                error!("Failed to create overlay directory {dir}: {e}");
+            }
+        }
+
+        MountSpec::overlay(
+            "/etc",
+            "lowerdir=/etc,upperdir=/ephemeral/etc/upper,workdir=/ephemeral/etc/work",
+        )
+        .mount_best_effort();
+
+        MountSpec::overlay(
+            "/var",
+            "lowerdir=/var,upperdir=/ephemeral/var/upper,workdir=/ephemeral/var/work",
+        )
+        .mount_best_effort();
+
         symlinkat("/proc/self/fd", None, "/dev/fd")
             .map_err(FsError::FileCreationFailure)?;
         symlinkat("/proc/self/fd/0", None, "/dev/stdin")

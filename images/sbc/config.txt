@@ -1,0 +1,18 @@
+# ---------------------------------------------------------------------------- #
+# Raspberry Pi firmware configuration for the immutable aurae SBC image.
+# Read by start4.elf from the FAT32 boot partition before anything else runs.
+# ---------------------------------------------------------------------------- #
+
+# Boot the 64-bit U-Boot binary instead of a kernel; U-Boot then runs
+# boot.scr to load kernel8.img + DTB and set the squashfs root.
+arm_64bit=1
+kernel=u-boot.bin
+
+# Serial console on GPIO 14/15 (ttyS0, 115200 baud). enable_uart=1 also
+# pins the core clock so the mini UART baud rate stays stable.
+enable_uart=1
+
+# Headless immutable node: minimal GPU memory split, no rainbow splash.
+gpu_mem=16
+disable_splash=1
+boot_delay=0
