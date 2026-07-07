@@ -103,6 +103,7 @@ mod graceful_shutdown;
 mod init;
 mod logging;
 mod observe;
+mod pid_registry;
 mod spawn;
 mod vms;
 
