@@ -27,6 +27,10 @@
 //!   * `spawn_reaper_task()` which uses tokio's async SIGCHLD stream to
 //!     drain zombies via `waitpid(-1, …, WNOHANG)`.
 //!
+//! The decision of *which* contexts install these lives in
+//! `init::install_reaper`, keyed on `Context::needs_reaper` — one
+//! decision point so a future context can't forget the reaper.
+//!
 //! Why tokio's signal stream and not signalfd: `#[tokio::main]` has
 //! already spawned a multi-threaded runtime before `init()` runs, and
 //! signalfd needs SIGCHLD blocked in every thread. tokio's

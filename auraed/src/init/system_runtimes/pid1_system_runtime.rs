@@ -19,10 +19,8 @@ use crate::init::{
     fs::{CGROUP_MNT_FLAGS, CHMOD_0755, COMMON_MNT_FLAGS, FsError, MountSpec},
     logging, network,
     power::spawn_thread_power_button_listener,
-    sigchld_reaper,
     system_runtimes::create_tcp_socket_stream,
 };
-use anyhow::anyhow;
 use nix::{
     mount::MsFlags,
     unistd::{mkdir, symlinkat},
@@ -70,15 +68,9 @@ impl SystemRuntime for Pid1SystemRuntime {
         logging::init(verbose, false)?;
         info!("Running as pid 1");
 
-        // Reap orphans reparented to us before any child is spawned.
-        // Must happen before mounting /proc etc., none of which fork.
-        sigchld_reaper::set_child_subreaper().map_err(|e| {
-            SystemRuntimeError::Other(anyhow!(
-                "pid1: set_child_subreaper failed: {e}"
-            ))
-        })?;
-        sigchld_reaper::spawn_reaper_task()?;
-        info!("Registered child subreaper and SIGCHLD reaper");
+        // Zombie reaping is installed by init::install_reaper once this
+        // runtime returns; nothing below forks, so no child can be
+        // spawned before the reaper is in place.
 
         trace!("Configure filesystem");
 

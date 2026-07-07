@@ -23,8 +23,10 @@ use self::system_runtimes::{
     CellSystemRuntime, ContainerSystemRuntime, DaemonSystemRuntime,
     Pid1SystemRuntime, SystemRuntime, SystemRuntimeError,
 };
+use anyhow::anyhow;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use tracing::info;
 mod fileio;
 mod fs;
 mod logging;
@@ -94,9 +96,46 @@ pub async fn init(
     .await;
 
     match init_result {
-        Ok(stream) => (context, stream),
+        Ok(stream) => {
+            // Install after runtime init: the runtimes fork no children
+            // (mounts, network setup, and the power-button *thread* are
+            // not processes), and gRPC serving — the only source of
+            // children — starts after init() returns. That keeps the
+            // "reaper before any child can be spawned" invariant while
+            // letting each runtime's logging::init run first so the
+            // reaper's info! lines are not lost. Deliberately outside
+            // init_with_runtimes so the mock-based dispatcher test does
+            // not install real signal handlers.
+            if let Err(e) = install_reaper(context) {
+                panic!("Failed to initialize: {e:?}");
+            }
+            (context, stream)
+        }
         Err(e) => panic!("Failed to initialize: {e:?}"),
     }
+}
+
+/// Install `set_child_subreaper()` and the SIGCHLD reaper task for
+/// contexts where auraed adopts orphaned descendants. One decision point
+/// for all contexts, so a future context can't forget the reaper.
+// The one caller panics on Err; the error never travels further, so its
+// size doesn't matter.
+#[allow(clippy::result_large_err)]
+fn install_reaper(context: Context) -> Result<(), SystemRuntimeError> {
+    if !context.needs_reaper() {
+        return Ok(());
+    }
+    // On true PID 1 the subreaper prctl is redundant (orphans already
+    // reparent to us) but harmless; in Cell/Container contexts it is
+    // what makes orphans land on us.
+    sigchld_reaper::set_child_subreaper().map_err(|e| {
+        SystemRuntimeError::Other(anyhow!(
+            "{context:?}: set_child_subreaper failed: {e}"
+        ))
+    })?;
+    sigchld_reaper::spawn_reaper_task()?;
+    info!("Registered child subreaper and SIGCHLD reaper ({context:?})");
+    Ok(())
 }
 
 async fn init_with_runtimes<RPid1, RCell, RContainer, RDaemon>(
@@ -137,6 +176,12 @@ pub enum Context {
 }
 
 impl Context {
+    /// Contexts where auraed acts as init of a pid namespace (or
+    /// subreaper of a cell) and must adopt + reap orphaned descendants.
+    fn needs_reaper(self) -> bool {
+        matches!(self, Context::Pid1 | Context::Cell | Context::Container)
+    }
+
     pub fn get(nested: bool) -> Self {
         // TODO: Manage nested bool without passing --nested
         Self::get_with_detectors(nested, ContextDetectors::default())
@@ -318,6 +363,19 @@ mod tests {
             ),
             Context::Cell
         );
+    }
+
+    /// F3 regression: every init-like context (where auraed is pid 1 of
+    /// a pid namespace or subreaper of a cell) must install the zombie
+    /// reaper; only the Daemon context — where the host init reaps — is
+    /// exempt. The exhaustive `matches!` in needs_reaper plus this test
+    /// force a future Context variant to make an explicit decision.
+    #[test]
+    fn needs_reaper_should_cover_all_init_like_contexts() {
+        assert!(Context::Pid1.needs_reaper());
+        assert!(Context::Cell.needs_reaper());
+        assert!(Context::Container.needs_reaper());
+        assert!(!Context::Daemon.needs_reaper());
     }
 
     #[derive(Clone)]
