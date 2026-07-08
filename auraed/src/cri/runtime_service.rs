@@ -38,9 +38,10 @@ use proto::cri::{
     PortForwardRequest, PortForwardResponse, RemoveContainerRequest,
     RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
     ReopenContainerLogRequest, ReopenContainerLogResponse,
-    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeConfigRequest,
-    RuntimeConfigResponse, StartContainerRequest, StartContainerResponse,
-    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition,
+    RuntimeConfigRequest, RuntimeConfigResponse, RuntimeStatus,
+    StartContainerRequest, StartContainerResponse, StatusRequest,
+    StatusResponse, StopContainerRequest, StopContainerResponse,
     StopPodSandboxRequest, StopPodSandboxResponse, StreamContainerStatsRequest,
     StreamContainerStatsResponse, StreamContainersRequest,
     StreamContainersResponse, StreamPodSandboxMetricsRequest,
@@ -56,11 +57,18 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing::info;
 
 use super::{error::RuntimeServiceError, sandbox_cache::SandboxCache};
 
 // The string to refer to the nested runtime spaces for recursive Auraed environments.
 const AURAE_SELF_IDENTIFIER: &str = "_aurae";
+
+// The version of the kubelet runtime API (not the runtime itself), per the
+// CRI convention followed by containerd and CRI-O.
+const KUBELET_RUNTIME_API_VERSION: &str = "0.1.0";
+const RUNTIME_NAME: &str = "auraed";
+const RUNTIME_API_VERSION: &str = "v1";
 
 #[derive(Debug, Clone)]
 pub struct RuntimeService {
@@ -79,7 +87,12 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         &self,
         _request: Request<VersionRequest>,
     ) -> Result<Response<VersionResponse>, Status> {
-        todo!()
+        Ok(Response::new(VersionResponse {
+            version: KUBELET_RUNTIME_API_VERSION.to_string(),
+            runtime_name: RUNTIME_NAME.to_string(),
+            runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+            runtime_api_version: RUNTIME_API_VERSION.to_string(),
+        }))
     }
 
     /// Run a pod with the Aurae runtime daemon.
@@ -259,35 +272,35 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         // // TODO: Pull sandbox from cache
         // // TODO schedule as tenant container
 
-        todo!()
+        Err(Status::unimplemented("CreateContainer is not implemented"))
     }
 
     async fn start_container(
         &self,
         _request: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("StartContainer is not implemented"))
     }
 
     async fn stop_container(
         &self,
         _request: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("StopContainer is not implemented"))
     }
 
     async fn remove_container(
         &self,
         _request: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("RemoveContainer is not implemented"))
     }
 
     async fn list_containers(
         &self,
         _request: Request<ListContainersRequest>,
     ) -> Result<Response<ListContainersResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ListContainers is not implemented"))
     }
 
     type StreamContainersStream =
@@ -304,63 +317,65 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         &self,
         _request: Request<ContainerStatusRequest>,
     ) -> Result<Response<ContainerStatusResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ContainerStatus is not implemented"))
     }
 
     async fn update_container_resources(
         &self,
         _request: Request<UpdateContainerResourcesRequest>,
     ) -> Result<Response<UpdateContainerResourcesResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented(
+            "UpdateContainerResources is not implemented",
+        ))
     }
 
     async fn reopen_container_log(
         &self,
         _request: Request<ReopenContainerLogRequest>,
     ) -> Result<Response<ReopenContainerLogResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ReopenContainerLog is not implemented"))
     }
 
     async fn exec_sync(
         &self,
         _request: Request<ExecSyncRequest>,
     ) -> Result<Response<ExecSyncResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ExecSync is not implemented"))
     }
 
     async fn exec(
         &self,
         _request: Request<ExecRequest>,
     ) -> Result<Response<ExecResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("Exec is not implemented"))
     }
 
     async fn attach(
         &self,
         _request: Request<AttachRequest>,
     ) -> Result<Response<AttachResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("Attach is not implemented"))
     }
 
     async fn port_forward(
         &self,
         _request: Request<PortForwardRequest>,
     ) -> Result<Response<PortForwardResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("PortForward is not implemented"))
     }
 
     async fn container_stats(
         &self,
         _request: Request<ContainerStatsRequest>,
     ) -> Result<Response<ContainerStatsResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ContainerStats is not implemented"))
     }
 
     async fn list_container_stats(
         &self,
         _request: Request<ListContainerStatsRequest>,
     ) -> Result<Response<ListContainerStatsResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ListContainerStats is not implemented"))
     }
 
     type StreamContainerStatsStream =
@@ -377,14 +392,14 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         &self,
         _request: Request<PodSandboxStatsRequest>,
     ) -> Result<Response<PodSandboxStatsResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("PodSandboxStats is not implemented"))
     }
 
     async fn list_pod_sandbox_stats(
         &self,
         _request: Request<ListPodSandboxStatsRequest>,
     ) -> Result<Response<ListPodSandboxStatsResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ListPodSandboxStats is not implemented"))
     }
 
     type StreamPodSandboxStatsStream =
@@ -399,23 +414,66 @@ impl runtime_service_server::RuntimeService for RuntimeService {
 
     async fn update_runtime_config(
         &self,
-        _request: Request<UpdateRuntimeConfigRequest>,
+        request: Request<UpdateRuntimeConfigRequest>,
     ) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
-        todo!()
+        // Acknowledge the kubelet's runtime configuration. auraed does not
+        // manage pod networking yet, so the pod CIDR is recorded but unused.
+        if let Some(pod_cidr) = request
+            .into_inner()
+            .runtime_config
+            .and_then(|c| c.network_config)
+            .map(|n| n.pod_cidr)
+            .filter(|cidr| !cidr.is_empty())
+        {
+            info!("UpdateRuntimeConfig: pod CIDR {pod_cidr}");
+        }
+        Ok(Response::new(UpdateRuntimeConfigResponse {}))
     }
 
     async fn status(
         &self,
-        _request: Request<StatusRequest>,
+        request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        todo!()
+        let conditions = vec![
+            RuntimeCondition {
+                r#type: "RuntimeReady".to_string(),
+                status: true,
+                ..Default::default()
+            },
+            // Pod networking is host-managed for now; report ready so the
+            // kubelet does not hold the node NotReady on a missing CNI.
+            RuntimeCondition {
+                r#type: "NetworkReady".to_string(),
+                status: true,
+                ..Default::default()
+            },
+        ];
+
+        let info = if request.into_inner().verbose {
+            std::collections::HashMap::from([(
+                "config".to_string(),
+                serde_json::json!({
+                    "runtimeName": RUNTIME_NAME,
+                    "runtimeVersion": env!("CARGO_PKG_VERSION"),
+                })
+                .to_string(),
+            )])
+        } else {
+            Default::default()
+        };
+
+        Ok(Response::new(StatusResponse {
+            status: Some(RuntimeStatus { conditions }),
+            info,
+            ..Default::default()
+        }))
     }
 
     async fn checkpoint_container(
         &self,
         _request: Request<CheckpointContainerRequest>,
     ) -> Result<Response<CheckpointContainerResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("CheckpointContainer is not implemented"))
     }
 
     type GetContainerEventsStream =
@@ -425,21 +483,21 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         &self,
         _request: Request<GetEventsRequest>,
     ) -> Result<Response<Self::GetContainerEventsStream>, Status> {
-        todo!()
+        Err(Status::unimplemented("GetContainerEvents is not implemented"))
     }
 
     async fn list_metric_descriptors(
         &self,
         _request: Request<ListMetricDescriptorsRequest>,
     ) -> Result<Response<ListMetricDescriptorsResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ListMetricDescriptors is not implemented"))
     }
 
     async fn list_pod_sandbox_metrics(
         &self,
         _request: Request<ListPodSandboxMetricsRequest>,
     ) -> Result<Response<ListPodSandboxMetricsResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ListPodSandboxMetrics is not implemented"))
     }
 
     type StreamPodSandboxMetricsStream =

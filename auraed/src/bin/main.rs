@@ -70,6 +70,17 @@ struct AuraedOptions {
     /// a secure multi tenant system.
     #[clap(short, long, value_parser)]
     socket: Option<String>,
+    /// Serve the CRI services (`RuntimeService` + `ImageService`) on a
+    /// dedicated unix socket WITHOUT mTLS, e.g. /var/run/aurae/cri.sock.
+    /// Disabled unless set.
+    ///
+    /// This is how the Kubernetes kubelet (and crictl/critest) dial a
+    /// container runtime; they cannot present client certificates. The
+    /// socket is created with mode 0o660 so its filesystem permissions
+    /// are the trust boundary, mirroring containerd and CRI-O. All other
+    /// services remain exclusively on the mTLS socket.
+    #[clap(long, value_parser)]
+    cri_socket: Option<PathBuf>,
     /// Aurae runtime path.  Defaults to /var/run/aurae.
     ///
     /// Here is where the auraed daemon will store artifacts such as
@@ -143,6 +154,7 @@ async fn handle_default(
         server_key,
         ca_crt,
         socket,
+        cri_socket,
         runtime_dir,
         library_dir,
         verbose,
@@ -171,7 +183,7 @@ async fn handle_default(
     };
 
     // Run the auraed daemon with the configured runtime
-    run(runtime, socket, verbose, nested).await?;
+    run(runtime, socket, cri_socket, verbose, nested).await?;
     Ok(())
 }
 

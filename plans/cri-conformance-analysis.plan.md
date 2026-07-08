@@ -224,11 +224,11 @@ implementation phases to make conformance testing possible and tracked.
 
 Prerequisites: Linux host with cgroup v2, root, Rust toolchain per
 `rust-toolchain.toml`, and cri-tools matching the vendored spec version
-(v1.26.x today; upgrade in lockstep with the proto refresh).
+(v1.36.x today; upgrade in lockstep with the proto refresh).
 
 ```bash
 # 1. Install cri-tools (critest + crictl), version-matched to the proto
-VERSION="v1.26.1"
+VERSION="v1.36.0"
 curl -sSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${VERSION}/critest-${VERSION}-linux-amd64.tar.gz" | sudo tar -C /usr/local/bin -xz
 curl -sSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${VERSION}/crictl-${VERSION}-linux-amd64.tar.gz"  | sudo tar -C /usr/local/bin -xz
 
@@ -254,8 +254,8 @@ sudo critest \
   --report-dir ./target/critest
 ```
 
-Until Phase 1 lands, step 3 fails at the TLS handshake — that is the first
-blocker to remove. Wrap steps 2–5 in `hack/cri-conformance.sh`.
+Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
+`make cri-conformance`).
 
 ### Completeness tracking mechanism (proposal)
 
@@ -351,6 +351,27 @@ blocker to remove. Wrap steps 2–5 in `hack/cri-conformance.sh`.
 - [x] Phase -1: tests pass (workspace excl. auraed, and auraed's 86 unit
       tests on musl; root-only integration tests skipped as usual for
       non-root environments)
+- [x] Phase 1: optional `--cri-socket <path>` flag added to auraed; serves
+      *only* `RuntimeServiceServer` + `ImageServiceServer` on a dedicated
+      unix socket without TLS (socket mode 0o660, opt-in, default off); the
+      mTLS socket is untouched
+- [x] Phase 1: `ImageService` registered on the gRPC server(s) and marked
+      serving in the health reporter (no longer dead code)
+- [x] Phase 1: every `todo!()` in `runtime_service.rs` and
+      `image_service.rs` replaced with `Err(Status::unimplemented(...))` —
+      no CRI RPC panics the daemon anymore
+- [x] Phase 1: `Version` implemented (runtime_name `auraed`,
+      runtime_api_version `v1`, cargo package version)
+- [x] Phase 1: `Status` implemented (`RuntimeReady`/`NetworkReady`
+      conditions; verbose info map)
+- [x] Phase 1: `UpdateRuntimeConfig` implemented (accepts and logs the pod
+      CIDR, returns OK)
+- [x] Phase 1: `hack/cri-conformance.sh` added (starts auraed with the CRI
+      socket, crictl smoke test, critest with JUnit report) plus a
+      `make cri-conformance` target
+- [ ] Phase 1: crictl/critest executed against auraed on a root-capable
+      host (requires root + cri-tools v1.36.x; not possible in this
+      environment)
 
 ## Code Pointers
 
@@ -418,7 +439,7 @@ blocker to remove. Wrap steps 2–5 in `hack/cri-conformance.sh`.
 - The `pods/` directory at the repo root is orphaned pre-CRI PodService code
   (not a workspace member; its registration in `lib.rs` is commented out) —
   recommend deleting it in a follow-up to avoid confusion with the CRI path.
-- critest version must track the vendored proto version (v1.26.x now); when
+- critest version must track the vendored proto version (v1.36.x now); when
   the proto is refreshed, bump cri-tools in lockstep.
 - No `.opencode-answers.json` was present in the workspace root; no blocking
   questions arose — all analysis was possible from the source tree.

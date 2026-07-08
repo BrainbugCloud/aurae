@@ -245,6 +245,14 @@ else
 	sudo -E $(HOME)/.cargo/bin/auraed
 endif
 
+.PHONY: cri-conformance
+cri-conformance: auraed-build ## Run the CRI validation suite (critest) against auraed
+ifeq ($(uid), 0)
+	./hack/cri-conformance.sh
+else
+	sudo -E ./hack/cri-conformance.sh
+endif
+
 #------------------------------------------------------------------------------#
 
 # Commands for not auraed

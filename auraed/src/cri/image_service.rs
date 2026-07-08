@@ -52,8 +52,14 @@ use proto::cri::{
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
 pub struct ImageService {}
+
+impl ImageService {
+    pub fn new() -> Self {
+        ImageService {}
+    }
+}
 
 #[tonic::async_trait]
 impl image_service_server::ImageService for ImageService {
@@ -61,7 +67,7 @@ impl image_service_server::ImageService for ImageService {
         &self,
         _request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ListImages is not implemented"))
     }
 
     type StreamImagesStream =
@@ -78,27 +84,27 @@ impl image_service_server::ImageService for ImageService {
         &self,
         _request: Request<ImageStatusRequest>,
     ) -> Result<Response<ImageStatusResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ImageStatus is not implemented"))
     }
 
     async fn pull_image(
         &self,
         _request: Request<PullImageRequest>,
     ) -> Result<Response<PullImageResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("PullImage is not implemented"))
     }
 
     async fn remove_image(
         &self,
         _request: Request<RemoveImageRequest>,
     ) -> Result<Response<RemoveImageResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("RemoveImage is not implemented"))
     }
 
     async fn image_fs_info(
         &self,
         _request: Request<ImageFsInfoRequest>,
     ) -> Result<Response<ImageFsInfoResponse>, Status> {
-        todo!()
+        Err(Status::unimplemented("ImageFsInfo is not implemented"))
     }
 }

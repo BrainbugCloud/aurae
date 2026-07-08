@@ -69,26 +69,30 @@ use crate::ebpf::{
     SignalSignalGenerateTracepointProgram, TaskstatsExitKProbeProgram,
 };
 use crate::{
-    cells::CellService, cri::oci::AuraeOCIBuilder,
-    cri::runtime_service::RuntimeService, discovery::DiscoveryService,
-    init::Context as AuraeContext, init::SocketStream,
-    logging::log_channel::LogChannel, observe::ObserveService,
-    spawn::spawn_auraed_oci_to,
+    cells::CellService, cri::image_service::ImageService,
+    cri::oci::AuraeOCIBuilder, cri::runtime_service::RuntimeService,
+    discovery::DiscoveryService, init::Context as AuraeContext,
+    init::SocketStream, logging::log_channel::LogChannel,
+    observe::ObserveService, spawn::spawn_auraed_oci_to,
 };
 use anyhow::{Context, anyhow};
 use aurae_ebpf_shared::{ForkedProcess, ProcessExit, Signal};
 use once_cell::sync::OnceCell;
 use proto::{
     cells::cell_service_server::CellServiceServer,
+    cri::image_service_server::ImageServiceServer,
     cri::runtime_service_server::RuntimeServiceServer,
     discovery::discovery_service_server::DiscoveryServiceServer,
     observe::observe_service_server::ObserveServiceServer,
     vms::vm_service_server::VmServiceServer,
 };
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::server::Connected;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tracing::{error, info, trace, warn};
@@ -162,9 +166,17 @@ impl Default for AuraedRuntime {
 }
 
 /// Starts the runtime loop for the daemon.
+///
+/// When `cri_socket` is provided, a second gRPC server without TLS is
+/// started on that unix socket, serving only the CRI services
+/// (RuntimeService + ImageService). This is how the kubelet, crictl, and
+/// critest expect to dial a container runtime; the socket's filesystem
+/// permissions are the trust boundary, mirroring containerd and CRI-O.
+/// The mTLS socket remains the front door for everything else.
 pub async fn run(
     runtime: AuraedRuntime,
     socket: Option<String>,
+    cri_socket: Option<PathBuf>,
     verbose: bool,
     nested: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -172,6 +184,7 @@ pub async fn run(
         runtime: &AuraedRuntime,
         context: AuraeContext,
         socket_stream: T,
+        cri_socket: Option<PathBuf>,
     ) -> Result<(), Box<dyn std::error::Error>>
     where
         T: tokio_stream::Stream<Item = Result<IO, IE>> + Send + 'static,
@@ -278,6 +291,11 @@ pub async fn run(
             .set_serving::<RuntimeServiceServer<RuntimeService>>()
             .await;
 
+        let image_service = ImageService::new();
+        let image_service_server =
+            ImageServiceServer::new(image_service.clone());
+        health_reporter.set_serving::<ImageServiceServer<ImageService>>().await;
+
         let vm_service = VmService::new();
         let vm_service_server = VmServiceServer::new(vm_service.clone());
         health_reporter.set_serving::<VmServiceServer<VmService>>().await;
@@ -299,6 +317,7 @@ pub async fn run(
                 .add_service(observe_service_server)
                 // .add_service(pod_service_server)
                 .add_service(runtime_service_server)
+                .add_service(image_service_server)
                 .add_service(vm_service_server)
                 .serve_with_incoming_shutdown(socket_stream, async {
                     let mut graceful_shutdown_signal = graceful_shutdown_signal;
@@ -312,6 +331,43 @@ pub async fn run(
 
             Ok(())
         });
+
+        // Optionally serve the CRI services on a dedicated, TLS-free unix
+        // socket for the kubelet/crictl/critest, which cannot present
+        // client certificates. The services are shared with the mTLS
+        // server (RuntimeService clones share the sandbox cache).
+        let cri_server_handle = match cri_socket {
+            Some(cri_socket_path) => {
+                let cri_stream = bind_cri_socket(&cri_socket_path).await?;
+                warn!(
+                    "CRI socket is served without mTLS; filesystem permissions are the trust boundary: {}",
+                    cri_socket_path.display()
+                );
+                let cri_runtime_service_server =
+                    RuntimeServiceServer::new(runtime_service.clone());
+                let cri_image_service_server =
+                    ImageServiceServer::new(image_service.clone());
+                let mut cri_shutdown_signal = graceful_shutdown.subscribe();
+                Some(tokio::spawn(async move {
+                    Server::builder()
+                        .add_service(cri_runtime_service_server)
+                        .add_service(cri_image_service_server)
+                        .serve_with_incoming_shutdown(cri_stream, async move {
+                            let _ = cri_shutdown_signal.changed().await;
+                            info!(
+                                "CRI gRPC server received shutdown signal..."
+                            );
+                        })
+                        .await
+                        .with_context(|| "CRI gRPC server exited with error")?;
+
+                    info!("CRI gRPC server exited successfully");
+
+                    Ok(())
+                }))
+            }
+            None => None,
+        };
 
         // Event loop
         let graceful_shutdown_handle = tokio::spawn(async {
@@ -329,9 +385,17 @@ pub async fn run(
             }
         }
 
+        let cri_server = async {
+            match cri_server_handle {
+                Some(handle) => flatten(handle).await,
+                None => Ok(()),
+            }
+        };
+
         if let Err(e) = tokio::try_join!(
             flatten(server_handle),
-            flatten(graceful_shutdown_handle)
+            flatten(graceful_shutdown_handle),
+            cri_server,
         ) {
             error!("exiting due to error: {e:?}");
         }
@@ -343,9 +407,43 @@ pub async fn run(
 
     let (context, stream) = init::init(verbose, nested, socket).await;
     match stream {
-        SocketStream::Tcp(stream) => inner(runtime, context, stream).await,
-        SocketStream::Unix(stream) => inner(runtime, context, stream).await,
+        SocketStream::Tcp(stream) => {
+            inner(runtime, context, stream, cri_socket).await
+        }
+        SocketStream::Unix(stream) => {
+            inner(runtime, context, stream, cri_socket).await
+        }
     }
+}
+
+/// Bind the dedicated CRI unix socket. Unlike the main user access socket
+/// (mode 0o766, mTLS-authenticated), the CRI socket carries no transport
+/// authentication, so it is restricted to the owner and group (0o660).
+async fn bind_cri_socket(
+    socket_path: &Path,
+) -> Result<UnixListenerStream, anyhow::Error> {
+    let _ = std::fs::remove_file(socket_path);
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await.with_context(|| {
+            format!(
+                "Failed to create directory for CRI socket: {}",
+                socket_path.display()
+            )
+        })?;
+    }
+
+    let listener = UnixListener::bind(socket_path).with_context(|| {
+        format!("Failed to bind CRI socket: {}", socket_path.display())
+    })?;
+    std::fs::set_permissions(
+        socket_path,
+        std::fs::Permissions::from_mode(0o660),
+    )?;
+    info!("CRI socket created: {}", socket_path.display());
+
+    Ok(UnixListenerStream::new(listener))
 }
 
 /// Write the container OCI spec to the filesystem in preparation for spawning Auraed using a container runtime.
