@@ -38,11 +38,17 @@ use proto::cri::{
     PortForwardRequest, PortForwardResponse, RemoveContainerRequest,
     RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
     ReopenContainerLogRequest, ReopenContainerLogResponse,
-    RunPodSandboxRequest, RunPodSandboxResponse, StartContainerRequest,
-    StartContainerResponse, StatusRequest, StatusResponse,
-    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest,
-    StopPodSandboxResponse, UpdateContainerResourcesRequest,
-    UpdateContainerResourcesResponse, UpdateRuntimeConfigRequest,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeConfigRequest,
+    RuntimeConfigResponse, StartContainerRequest, StartContainerResponse,
+    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, StreamContainerStatsRequest,
+    StreamContainerStatsResponse, StreamContainersRequest,
+    StreamContainersResponse, StreamPodSandboxMetricsRequest,
+    StreamPodSandboxMetricsResponse, StreamPodSandboxStatsRequest,
+    StreamPodSandboxStatsResponse, StreamPodSandboxesRequest,
+    StreamPodSandboxesResponse, UpdateContainerResourcesRequest,
+    UpdateContainerResourcesResponse, UpdatePodSandboxResourcesRequest,
+    UpdatePodSandboxResourcesResponse, UpdateRuntimeConfigRequest,
     UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
     runtime_service_server,
 };
@@ -229,6 +235,16 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         }))
     }
 
+    type StreamPodSandboxesStream =
+        ReceiverStream<Result<StreamPodSandboxesResponse, Status>>;
+
+    async fn stream_pod_sandboxes(
+        &self,
+        _request: Request<StreamPodSandboxesRequest>,
+    ) -> Result<Response<Self::StreamPodSandboxesStream>, Status> {
+        Err(Status::unimplemented("StreamPodSandboxes is not implemented"))
+    }
+
     async fn create_container(
         &self,
         _request: Request<CreateContainerRequest>,
@@ -272,6 +288,16 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         _request: Request<ListContainersRequest>,
     ) -> Result<Response<ListContainersResponse>, Status> {
         todo!()
+    }
+
+    type StreamContainersStream =
+        ReceiverStream<Result<StreamContainersResponse, Status>>;
+
+    async fn stream_containers(
+        &self,
+        _request: Request<StreamContainersRequest>,
+    ) -> Result<Response<Self::StreamContainersStream>, Status> {
+        Err(Status::unimplemented("StreamContainers is not implemented"))
     }
 
     async fn container_status(
@@ -337,6 +363,16 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         todo!()
     }
 
+    type StreamContainerStatsStream =
+        ReceiverStream<Result<StreamContainerStatsResponse, Status>>;
+
+    async fn stream_container_stats(
+        &self,
+        _request: Request<StreamContainerStatsRequest>,
+    ) -> Result<Response<Self::StreamContainerStatsStream>, Status> {
+        Err(Status::unimplemented("StreamContainerStats is not implemented"))
+    }
+
     async fn pod_sandbox_stats(
         &self,
         _request: Request<PodSandboxStatsRequest>,
@@ -349,6 +385,16 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         _request: Request<ListPodSandboxStatsRequest>,
     ) -> Result<Response<ListPodSandboxStatsResponse>, Status> {
         todo!()
+    }
+
+    type StreamPodSandboxStatsStream =
+        ReceiverStream<Result<StreamPodSandboxStatsResponse, Status>>;
+
+    async fn stream_pod_sandbox_stats(
+        &self,
+        _request: Request<StreamPodSandboxStatsRequest>,
+    ) -> Result<Response<Self::StreamPodSandboxStatsStream>, Status> {
+        Err(Status::unimplemented("StreamPodSandboxStats is not implemented"))
     }
 
     async fn update_runtime_config(
@@ -394,5 +440,31 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         _request: Request<ListPodSandboxMetricsRequest>,
     ) -> Result<Response<ListPodSandboxMetricsResponse>, Status> {
         todo!()
+    }
+
+    type StreamPodSandboxMetricsStream =
+        ReceiverStream<Result<StreamPodSandboxMetricsResponse, Status>>;
+
+    async fn stream_pod_sandbox_metrics(
+        &self,
+        _request: Request<StreamPodSandboxMetricsRequest>,
+    ) -> Result<Response<Self::StreamPodSandboxMetricsStream>, Status> {
+        Err(Status::unimplemented("StreamPodSandboxMetrics is not implemented"))
+    }
+
+    async fn runtime_config(
+        &self,
+        _request: Request<RuntimeConfigRequest>,
+    ) -> Result<Response<RuntimeConfigResponse>, Status> {
+        Err(Status::unimplemented("RuntimeConfig is not implemented"))
+    }
+
+    async fn update_pod_sandbox_resources(
+        &self,
+        _request: Request<UpdatePodSandboxResourcesRequest>,
+    ) -> Result<Response<UpdatePodSandboxResourcesResponse>, Status> {
+        Err(Status::unimplemented(
+            "UpdatePodSandboxResources is not implemented",
+        ))
     }
 }

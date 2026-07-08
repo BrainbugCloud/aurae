@@ -46,8 +46,10 @@ use proto::cri::{
     ImageFsInfoRequest, ImageFsInfoResponse, ImageStatusRequest,
     ImageStatusResponse, ListImagesRequest, ListImagesResponse,
     PullImageRequest, PullImageResponse, RemoveImageRequest,
-    RemoveImageResponse, image_service_server,
+    RemoveImageResponse, StreamImagesRequest, StreamImagesResponse,
+    image_service_server,
 };
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 #[allow(dead_code)]
@@ -60,6 +62,16 @@ impl image_service_server::ImageService for ImageService {
         _request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
         todo!()
+    }
+
+    type StreamImagesStream =
+        ReceiverStream<Result<StreamImagesResponse, Status>>;
+
+    async fn stream_images(
+        &self,
+        _request: Request<StreamImagesRequest>,
+    ) -> Result<Response<Self::StreamImagesStream>, Status> {
+        Err(Status::unimplemented("StreamImages is not implemented"))
     }
 
     async fn image_status(
