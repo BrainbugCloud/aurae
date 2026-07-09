@@ -52,11 +52,14 @@ use oci_spec::runtime::{
     LinuxCapabilitiesBuilder, MountBuilder, ProcessBuilder, RootBuilder, Spec,
     SpecBuilder, UserBuilder,
 };
-use proto::cri::PodSandboxConfig;
+use proto::cri::{NamespaceMode, PodSandboxConfig};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 pub struct AuraeOCIBuilder {
     spec_builder: SpecBuilder,
+    sandbox_id: Option<String>,
+    pod_sandbox_config: Option<PodSandboxConfig>,
 }
 
 impl AuraeOCIBuilder {
@@ -255,19 +258,240 @@ impl AuraeOCIBuilder {
                         "/proc/sys".to_string(),
                         "/proc/sysrq-trigger".to_string(),
                     ]       )
-                    .build().expect("default oci: linux"))
+                    .build().expect("default oci: linux")),
+            sandbox_id: None,
+            pod_sandbox_config: None,
         }
     }
 
+    /// Record the kubelet-provided `PodSandboxConfig` so `build()` can fold
+    /// it into the default spec. The sandbox id keys the sandbox's cgroup
+    /// leaf below the kubelet's cgroup parent.
     pub fn overload_pod_sandbox_config(
-        self,
-        _config: PodSandboxConfig,
+        mut self,
+        sandbox_id: &str,
+        config: PodSandboxConfig,
     ) -> AuraeOCIBuilder {
-        // TODO Map the Linux security context, mounts, ports, etc to the OCI spec
-        // Appends the current pod config to the SpecBuilder
+        self.sandbox_id = Some(sandbox_id.to_string());
+        self.pod_sandbox_config = Some(config);
         self
     }
+
     pub fn build(self) -> Result<Spec, OciSpecError> {
-        self.spec_builder.build()
+        let mut spec = self.spec_builder.build()?;
+        if let Some(config) = &self.pod_sandbox_config {
+            apply_pod_sandbox_config(
+                &mut spec,
+                self.sandbox_id.as_deref().unwrap_or_default(),
+                config,
+            )?;
+        }
+        Ok(spec)
+    }
+}
+
+/// Fold the kubelet's `PodSandboxConfig` into the default OCI spec:
+/// hostname, cgroup parent, sysctls, and the Linux sandbox security context
+/// (run-as uid/gid, read-only rootfs, host namespace modes). Privileged
+/// mode, seccomp/AppArmor/SELinux profiles, and user namespaces are not
+/// mapped yet.
+fn apply_pod_sandbox_config(
+    spec: &mut Spec,
+    sandbox_id: &str,
+    config: &PodSandboxConfig,
+) -> Result<(), OciSpecError> {
+    if !config.hostname.is_empty() {
+        let _ = spec.set_hostname(Some(config.hostname.clone()));
+    }
+
+    let Some(linux_config) = config.linux.as_ref() else {
+        return Ok(());
+    };
+
+    if let Some(linux) = spec.linux_mut().as_mut() {
+        if !linux_config.cgroup_parent.is_empty() {
+            let _ = linux.set_cgroups_path(Some(PathBuf::from(format!(
+                "{}/{}",
+                linux_config.cgroup_parent, sandbox_id
+            ))));
+        }
+
+        if !linux_config.sysctls.is_empty() {
+            let _ = linux.set_sysctl(Some(linux_config.sysctls.clone()));
+        }
+
+        if let Some(namespace_options) = linux_config
+            .security_context
+            .as_ref()
+            .and_then(|sc| sc.namespace_options.as_ref())
+        {
+            // NamespaceMode::Node shares the host namespace, so the spec
+            // must not create a namespace of that type.
+            let node = NamespaceMode::Node as i32;
+            let mut host_namespaces = Vec::new();
+            if namespace_options.network == node {
+                host_namespaces.push(LinuxNamespaceType::Network);
+            }
+            if namespace_options.pid == node {
+                host_namespaces.push(LinuxNamespaceType::Pid);
+            }
+            if namespace_options.ipc == node {
+                host_namespaces.push(LinuxNamespaceType::Ipc);
+            }
+            if !host_namespaces.is_empty()
+                && let Some(namespaces) = linux.namespaces_mut().as_mut()
+            {
+                namespaces.retain(|ns| !host_namespaces.contains(&ns.typ()));
+            }
+        }
+    }
+
+    let Some(security_context) = linux_config.security_context.as_ref() else {
+        return Ok(());
+    };
+
+    if let Some(run_as_user) = security_context.run_as_user {
+        let uid = u32::try_from(run_as_user.value).map_err(|_| {
+            OciSpecError::Other(format!(
+                "invalid run_as_user uid: {}",
+                run_as_user.value
+            ))
+        })?;
+        let gid = match security_context.run_as_group {
+            Some(run_as_group) => {
+                u32::try_from(run_as_group.value).map_err(|_| {
+                    OciSpecError::Other(format!(
+                        "invalid run_as_group gid: {}",
+                        run_as_group.value
+                    ))
+                })?
+            }
+            None => uid,
+        };
+        if let Some(process) = spec.process_mut().as_mut() {
+            let _ = process.user_mut().set_uid(uid).set_gid(gid);
+        }
+    }
+
+    if security_context.readonly_rootfs
+        && let Some(root) = spec.root_mut().as_mut()
+    {
+        let _ = root.set_readonly(Some(true));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::cri::{
+        Int64Value, LinuxPodSandboxConfig, LinuxSandboxSecurityContext,
+        NamespaceOption,
+    };
+    use std::path::Path;
+
+    fn pod_sandbox_config() -> PodSandboxConfig {
+        PodSandboxConfig {
+            hostname: "pod-host".to_string(),
+            linux: Some(LinuxPodSandboxConfig {
+                cgroup_parent: "/kubepods/besteffort".to_string(),
+                sysctls: HashMap::from([(
+                    "net.ipv4.ip_unprivileged_port_start".to_string(),
+                    "0".to_string(),
+                )]),
+                security_context: Some(LinuxSandboxSecurityContext {
+                    run_as_user: Some(Int64Value { value: 1000 }),
+                    run_as_group: Some(Int64Value { value: 2000 }),
+                    readonly_rootfs: true,
+                    namespace_options: Some(NamespaceOption {
+                        network: NamespaceMode::Node as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overload_pod_sandbox_config_applies_kubelet_config() {
+        let spec = AuraeOCIBuilder::new()
+            .overload_pod_sandbox_config("sandbox-1", pod_sandbox_config())
+            .build()
+            .expect("building overloaded spec");
+
+        assert_eq!(spec.hostname().as_deref(), Some("pod-host"));
+
+        let linux = spec.linux().as_ref().expect("linux");
+        assert_eq!(
+            linux.cgroups_path().as_deref(),
+            Some(Path::new("/kubepods/besteffort/sandbox-1"))
+        );
+        assert_eq!(
+            linux
+                .sysctl()
+                .as_ref()
+                .expect("sysctl")
+                .get("net.ipv4.ip_unprivileged_port_start")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Host networking requested: the network namespace must be gone,
+        // the others untouched.
+        let namespaces = linux.namespaces().as_ref().expect("namespaces");
+        assert!(
+            !namespaces
+                .iter()
+                .any(|ns| ns.typ() == LinuxNamespaceType::Network)
+        );
+        assert!(
+            namespaces.iter().any(|ns| ns.typ() == LinuxNamespaceType::Pid)
+        );
+
+        let process = spec.process().as_ref().expect("process");
+        assert_eq!(process.user().uid(), 1000);
+        assert_eq!(process.user().gid(), 2000);
+
+        assert_eq!(spec.root().as_ref().expect("root").readonly(), Some(true));
+    }
+
+    #[test]
+    fn default_spec_is_untouched_without_pod_sandbox_config() {
+        let spec = AuraeOCIBuilder::new().build().expect("default spec");
+
+        assert_eq!(spec.hostname().as_deref(), Some("aurae"));
+        let linux = spec.linux().as_ref().expect("linux");
+        assert!(linux.cgroups_path().is_none());
+        assert!(
+            linux
+                .namespaces()
+                .as_ref()
+                .expect("namespaces")
+                .iter()
+                .any(|ns| ns.typ() == LinuxNamespaceType::Network)
+        );
+    }
+
+    #[test]
+    fn overload_pod_sandbox_config_rejects_invalid_uid() {
+        let mut config = pod_sandbox_config();
+        config
+            .linux
+            .as_mut()
+            .expect("linux")
+            .security_context
+            .as_mut()
+            .expect("security context")
+            .run_as_user = Some(Int64Value { value: -1 });
+
+        let result = AuraeOCIBuilder::new()
+            .overload_pod_sandbox_config("sandbox-1", config)
+            .build();
+
+        assert!(result.is_err());
     }
 }

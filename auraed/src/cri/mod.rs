@@ -43,9 +43,18 @@
 \* -------------------------------------------------------------------------- */
 
 pub mod image_service;
+pub mod image_store;
 pub mod oci;
 pub mod runtime_service;
 
+mod container;
 mod error;
+mod logs;
 mod sandbox;
 mod sandbox_cache;
+
+/// The string to refer to the nested runtime spaces for recursive Auraed
+/// environments. Doubles as the libcontainer id of every pod sandbox's init
+/// container (each sandbox gets its own container root under
+/// `pods_dir()/<sandbox_id>/`, so the shared id cannot collide).
+pub(crate) const AURAE_SELF_IDENTIFIER: &str = "_aurae";

@@ -14,6 +14,7 @@
 \* -------------------------------------------------------------------------- */
 
 use super::error::{Result, RuntimeServiceError};
+use crate::cri::container::TenantContainer;
 use crate::cri::sandbox::Sandbox;
 use std::collections::HashMap;
 
@@ -45,17 +46,8 @@ impl SandboxCache {
         Ok(sandbox)
     }
 
-    pub fn get(&self, sandbox_id: &String) -> Result<&Sandbox> {
-        let Some(sandbox) = self.cache.get(sandbox_id) else {
-            return Err(RuntimeServiceError::SandboxNotFound {
-                sandbox_id: sandbox_id.clone(),
-            });
-        };
-        Ok(sandbox)
-    }
-
-    pub fn list(&self) -> Result<Vec<&Sandbox>> {
-        Ok(self.cache.values().collect())
+    pub fn list_mut(&mut self) -> Vec<&mut Sandbox> {
+        self.cache.values_mut().collect()
     }
 
     pub fn remove(&mut self, sandbox_id: &String) -> Result<()> {
@@ -65,5 +57,28 @@ impl SandboxCache {
             });
         }
         Ok(())
+    }
+
+    /// Find a tenant container by id across all sandboxes. Container ids
+    /// are generated uuids, so at most one sandbox holds a match.
+    pub fn get_tenant_mut(
+        &mut self,
+        container_id: &str,
+    ) -> Result<&mut TenantContainer> {
+        self.cache
+            .values_mut()
+            .flat_map(|sandbox| sandbox.tenants.iter_mut())
+            .find(|tenant| tenant.id() == container_id)
+            .ok_or_else(|| RuntimeServiceError::ContainerNotFound {
+                container_id: container_id.to_string(),
+            })
+    }
+
+    /// All tenant containers across all sandboxes.
+    pub fn list_tenants_mut(&mut self) -> Vec<&mut TenantContainer> {
+        self.cache
+            .values_mut()
+            .flat_map(|sandbox| sandbox.tenants.iter_mut())
+            .collect()
     }
 }

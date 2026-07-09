@@ -146,6 +146,10 @@ impl AuraedRuntime {
         self.runtime_dir.join("pods")
     }
 
+    pub(crate) fn images_dir(&self) -> PathBuf {
+        self.runtime_dir.join("images")
+    }
+
     pub(crate) fn default_socket_address(&self) -> PathBuf {
         self.runtime_dir.join("aurae.sock")
     }

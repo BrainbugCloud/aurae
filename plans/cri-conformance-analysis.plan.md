@@ -425,6 +425,89 @@ Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
 - [x] Phase 1b: pod cleaned up after the run (deleted on script exit via
       trap; leftover pods from aborted runs removed at start for
       idempotency)
+- [x] Phase 2: `RunPodSandbox` hardened — no `expect()`/`panic!()` left on
+      request paths (missing config/metadata and Windows configs are
+      rejected with `INVALID_ARGUMENT`; all fallible steps map to
+      `RuntimeServiceError::CreateError`); sandbox id is a generated uuid
+      instead of `metadata.name`; per-sandbox bundle dir
+      (`bundles_dir()/<id>` instead of one shared dir); on-disk remnants
+      cleaned up on failure
+- [x] Phase 2: `overload_pod_sandbox_config` implemented in `oci.rs` —
+      hostname, cgroup parent (sandbox leaf under the kubelet's parent),
+      sysctls, and Linux security context (run_as_user/run_as_group,
+      readonly rootfs, NODE-mode host namespaces dropped from the spec);
+      kubelet DNS config rendered into the sandbox rootfs as
+      `/etc/resolv.conf`; unit tests cover the mapping
+- [x] Phase 2: `PodSandboxStatus` returns a real `PodSandboxStatus` message
+      (state mapped Running→READY else NOTREADY, metadata/labels/
+      annotations echoed verbatim, created_at in nanoseconds, namespace
+      options, runtime_handler) instead of `status: None` with a
+      shoehorned container status
+- [x] Phase 2: `StopPodSandbox`/`RemovePodSandbox` idempotent per spec (OK
+      on unknown id and already-stopped; Stop kills the whole sandbox
+      cgroup; Remove force-stops via `delete(force)` and deletes container
+      state, cgroup, and on-disk dirs)
+- [x] Phase 2: `ListPodSandbox` supports the `PodSandboxFilter` (id, state,
+      label selector — ANDed) and populates
+      metadata/labels/annotations/created_at/state on every item (was: id
+      only, and the id was wrongly the shared `_aurae` container id)
+- [x] Phase 2: sandbox state survives auraed restarts — each sandbox
+      persists a `sandbox.json` (id, full `PodSandboxConfig`,
+      runtime_handler, created_at) in its pod dir; on startup the cache is
+      rebuilt from `pods_dir()` via `Sandbox::recover` (libcontainer state
+      reload + status refresh); unrecoverable dirs are skipped with a
+      warning
+- [x] Phase 2: minimal `ImageFsInfo` implemented (zero-usage report for the
+      bundles dir) — critest validates its image-endpoint connection with
+      this RPC in every spec, so the Phase 1 baseline had all 117 specs
+      failing on it before any pod-sandbox spec could run
+- [x] Phase 2: lint clean (clippy `-D warnings` on musl, `cargo fmt
+      --check`) and auraed unit tests pass (92, up from 86: OCI config
+      mapping, sandbox filter, resolv.conf rendering, SandboxSpec JSON
+      round-trip)
+- [x] Phase 2: critest re-run against the new build via
+      `hack/cri-conformance-cluster.sh` — **10 passed** / 86 failed / 26
+      skipped (Phase 1 baseline: 0 passed / 117 failed). First passing
+      specs ever: run/stop/remove PodSandbox [Conformance], preserving
+      PodSandbox attributes, Stop/Remove idempotence (not-found and
+      already-stopped), Version + runtime conditions, image pull timeout.
+      Every remaining failure is blocked on Phase 3 work (80×
+      `ImageStatus`, 3× `PullImage`, container lifecycle RPCs) — including
+      the two sysctl sandbox specs, which verify sysctls by starting a
+      container. JUnit report + log in `target/critest/`
+- [x] Phase 3: on-disk, content-addressed image store
+      (`auraed/src/cri/image_store.rs`, root `runtime_dir/images`) — blobs
+      under `blobs/sha256/`, one JSON record per image id under `index/`;
+      image id = config digest (containerd convention) so the same image
+      pulled under different tags or registries merges into one record;
+      index survives daemon restarts
+- [x] Phase 3: `PullImage` implemented via the `oci-client` crate
+      (rustls/ring TLS, multi-arch index resolution to the host platform,
+      anonymous + username/password + bearer-token auth); returns the
+      image id as `image_ref` per the v1.36 contract
+- [x] Phase 3: `ImageStatus` implemented (id, tag, and digest references
+      all resolve; unknown image returns empty response per spec; uid vs
+      username derived from the image config `User` field)
+- [x] Phase 3: `ListImages` implemented (with `ImageFilter` support;
+      merged repo_tags/repo_digests per image)
+- [x] Phase 3: `RemoveImage` implemented (removing by any reference
+      removes the image and all its tags per critest semantics; idempotent
+      on unknown references; orphaned blobs garbage-collected)
+- [x] Phase 3: `ImageFsInfo` reports real usage (bytes + inodes) of the
+      image store instead of the Phase 2 zero-usage placeholder
+- [x] Phase 3: unit tests for the image store (tag/digest/id resolution,
+      multi-tag and cross-registry merge, tag steal on moved tags, remove
+      + blob GC, restart recovery, image `User` → uid/username mapping)
+- [x] Phase 3: lint clean (clippy `-D warnings` on musl, `cargo fmt
+      --check`) and auraed unit tests pass (99, up from 92: image store
+      + image user mapping coverage)
+- [ ] Phase 3: critest re-run via `hack/cri-conformance-cluster.sh` with
+      the image service implemented
+- [ ] Phase 3: container lifecycle RPCs (CreateContainer/StartContainer/
+      StopContainer/RemoveContainer/ListContainers/ContainerStatus) as
+      tenant containers inside the sandbox
+- [ ] Phase 3: container logs in the kubelet format + `ReopenContainerLog`
+- [ ] Phase 3: `ExecSync`, then streaming `Exec`/`Attach`/`PortForward`
 
 ## Code Pointers
 

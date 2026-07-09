@@ -13,30 +13,35 @@
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
 
-#[allow(unused_imports)]
+use crate::cri::container::{SandboxContext, TenantContainer};
+use crate::cri::image_store::ImageStore;
 use crate::cri::oci::AuraeOCIBuilder;
-use crate::cri::sandbox::SandboxBuilder;
+use crate::cri::sandbox::{Sandbox, SandboxSpec};
+use crate::pid_registry;
 use crate::spawn_auraed_oci_to;
 use chrono::Utc;
-use libcontainer;
 use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::syscall::syscall::SyscallType;
-use nix::sys::signal::Signal::SIGKILL;
+use nix::errno::Errno;
+use nix::sys::signal::Signal::{SIGKILL, SIGTERM};
+use nix::sys::wait::{WaitStatus, waitpid};
 use proto::cri::{
     AttachRequest, AttachResponse, CheckpointContainerRequest,
     CheckpointContainerResponse, ContainerEventResponse, ContainerStatsRequest,
     ContainerStatsResponse, ContainerStatusRequest, ContainerStatusResponse,
-    CreateContainerRequest, CreateContainerResponse, ExecRequest, ExecResponse,
-    ExecSyncRequest, ExecSyncResponse, GetEventsRequest,
+    CreateContainerRequest, CreateContainerResponse, DnsConfig, ExecRequest,
+    ExecResponse, ExecSyncRequest, ExecSyncResponse, GetEventsRequest,
     ListContainerStatsRequest, ListContainerStatsResponse,
     ListContainersRequest, ListContainersResponse,
     ListMetricDescriptorsRequest, ListMetricDescriptorsResponse,
     ListPodSandboxMetricsRequest, ListPodSandboxMetricsResponse,
-    ListPodSandboxRequest, ListPodSandboxResponse, ListPodSandboxStatsRequest,
-    ListPodSandboxStatsResponse, PodSandbox, PodSandboxStatsRequest,
-    PodSandboxStatsResponse, PodSandboxStatusRequest, PodSandboxStatusResponse,
-    PortForwardRequest, PortForwardResponse, RemoveContainerRequest,
-    RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
+    ContainerState, ListPodSandboxRequest, ListPodSandboxResponse,
+    ListPodSandboxStatsRequest, ListPodSandboxStatsResponse, PodSandbox,
+    PodSandboxConfig, PodSandboxFilter, PodSandboxState,
+    PodSandboxStatsRequest, PodSandboxStatsResponse,
+    PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest,
+    PortForwardResponse, RemoveContainerRequest, RemoveContainerResponse,
+    RemovePodSandboxRequest, RemovePodSandboxResponse,
     ReopenContainerLogRequest, ReopenContainerLogResponse,
     RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition,
     RuntimeConfigRequest, RuntimeConfigResponse, RuntimeStatus,
@@ -53,16 +58,18 @@ use proto::cri::{
     UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
     runtime_service_server,
 };
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
-use tracing::info;
+use tracing::{info, warn};
+use uuid::Uuid;
 
-use super::{error::RuntimeServiceError, sandbox_cache::SandboxCache};
-
-// The string to refer to the nested runtime spaces for recursive Auraed environments.
-const AURAE_SELF_IDENTIFIER: &str = "_aurae";
+use super::{
+    AURAE_SELF_IDENTIFIER, error::RuntimeServiceError,
+    sandbox_cache::SandboxCache,
+};
 
 // The version of the kubelet runtime API (not the runtime itself), per the
 // CRI convention followed by containerd and CRI-O.
@@ -73,12 +80,186 @@ const RUNTIME_API_VERSION: &str = "v1";
 #[derive(Debug, Clone)]
 pub struct RuntimeService {
     sandboxes: Arc<Mutex<SandboxCache>>,
+    /// Shared with the [`crate::cri::image_service::ImageService`]: pulled
+    /// images become container rootfs here.
+    images: Arc<ImageStore>,
 }
 
 impl RuntimeService {
-    pub fn new() -> Self {
-        RuntimeService { sandboxes: Default::default() }
+    pub fn new(images: Arc<ImageStore>) -> Self {
+        // The kubelet expects a runtime to keep serving the sandboxes it
+        // created before a restart, so rebuild the cache from disk.
+        let mut cache = SandboxCache::default();
+        if let Some(runtime) = crate::AURAED_RUNTIME.get() {
+            rescan_sandboxes(&runtime.pods_dir(), &mut cache);
+        }
+        RuntimeService { sandboxes: Arc::new(Mutex::new(cache)), images }
     }
+
+    /// Poll a container's state (refreshing from disk) until it reports
+    /// exited or `timeout` elapses. Returns whether the exit was seen.
+    /// Never holds the sandbox lock across a sleep.
+    async fn wait_container_exit(
+        &self,
+        container_id: &str,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            {
+                let mut sandboxes = self.sandboxes.lock().await;
+                let Ok(tenant) = sandboxes.get_tenant_mut(container_id) else {
+                    return true; // removed concurrently: it is gone
+                };
+                tenant.refresh();
+                if tenant.cri_state() == ContainerState::ContainerExited {
+                    return true;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Rebuild the sandbox cache from the pods directory. Unrecoverable
+/// directories are skipped, never fatal: a broken pod dir must not take
+/// down the daemon.
+fn rescan_sandboxes(pods_dir: &Path, cache: &mut SandboxCache) {
+    let Ok(entries) = std::fs::read_dir(pods_dir) else {
+        return; // no pods directory yet, nothing to recover
+    };
+    for entry in entries.flatten() {
+        let pod_dir = entry.path();
+        if !pod_dir.is_dir() {
+            continue;
+        }
+        match Sandbox::recover(&pod_dir) {
+            Ok(sandbox) => {
+                let sandbox_id = sandbox.id().to_string();
+                info!(
+                    "Recovered pod sandbox '{sandbox_id}' from {}",
+                    pod_dir.display()
+                );
+                if let Err(e) = cache.add(sandbox_id, sandbox) {
+                    warn!("Failed to cache recovered sandbox: {e}");
+                }
+            }
+            Err(e) => warn!(
+                "Skipping unrecoverable pod directory {}: {e}",
+                pod_dir.display()
+            ),
+        }
+    }
+}
+
+/// Spawn the nested-auraed init container for a new sandbox and assemble
+/// the sandbox. On error the caller cleans up the on-disk remnants.
+fn create_sandbox(
+    sandbox_id: &str,
+    config: PodSandboxConfig,
+    runtime_handler: String,
+) -> Result<Sandbox, RuntimeServiceError> {
+    let create_error = |error: String| RuntimeServiceError::CreateError {
+        sandbox_id: sandbox_id.to_string(),
+        error,
+    };
+
+    let runtime = crate::AURAED_RUNTIME.get().ok_or_else(|| {
+        create_error("auraed runtime not initialized".to_string())
+    })?;
+    let bundle_path = runtime.bundles_dir().join(sandbox_id);
+    let pod_path = runtime.pods_dir().join(sandbox_id);
+
+    let oci_spec = AuraeOCIBuilder::new()
+        .overload_pod_sandbox_config(sandbox_id, config.clone())
+        .build()
+        .map_err(|e| create_error(e.to_string()))?;
+
+    // Emit the OCI bundle with a nested auraed as the init process
+    spawn_auraed_oci_to(bundle_path.clone(), oci_spec)
+        .map_err(|e| create_error(e.to_string()))?;
+
+    if let Some(dns_config) = &config.dns_config {
+        write_resolv_conf(&bundle_path, dns_config)
+            .map_err(|e| create_error(format!("writing resolv.conf: {e}")))?;
+    }
+
+    let mut init_container = ContainerBuilder::new(
+        AURAE_SELF_IDENTIFIER.to_string(),
+        SyscallType::default(),
+    )
+    .with_root_path(pod_path.clone())
+    .map_err(|e| create_error(e.to_string()))?
+    .as_init(bundle_path)
+    .with_systemd(false)
+    .build()
+    .map_err(|e| create_error(e.to_string()))?;
+
+    init_container.start().map_err(|e| create_error(e.to_string()))?;
+
+    let sandbox = Sandbox::new(
+        SandboxSpec {
+            id: sandbox_id.to_string(),
+            config,
+            runtime_handler,
+            created_at: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+        },
+        init_container,
+    );
+    // Persist for recovery across auraed restarts
+    sandbox.save_spec(&pod_path)?;
+    Ok(sandbox)
+}
+
+/// Best-effort removal of a sandbox's on-disk directories.
+fn cleanup_sandbox_dirs(sandbox_id: &str) {
+    if let Some(runtime) = crate::AURAED_RUNTIME.get() {
+        let _ = std::fs::remove_dir_all(runtime.pods_dir().join(sandbox_id));
+        let _ = std::fs::remove_dir_all(runtime.bundles_dir().join(sandbox_id));
+    }
+}
+
+/// Render the kubelet's DNS config into the sandbox bundle as
+/// /etc/resolv.conf.
+fn write_resolv_conf(
+    bundle_path: &Path,
+    dns_config: &DnsConfig,
+) -> std::io::Result<()> {
+    let mut contents = String::new();
+    for server in &dns_config.servers {
+        contents.push_str(&format!("nameserver {server}\n"));
+    }
+    if !dns_config.searches.is_empty() {
+        contents
+            .push_str(&format!("search {}\n", dns_config.searches.join(" ")));
+    }
+    if !dns_config.options.is_empty() {
+        contents
+            .push_str(&format!("options {}\n", dns_config.options.join(" ")));
+    }
+    let etc = bundle_path.join("rootfs/etc");
+    std::fs::create_dir_all(&etc)?;
+    std::fs::write(etc.join("resolv.conf"), contents)
+}
+
+/// All `PodSandboxFilter` fields are ANDed; every label in the selector
+/// must be present on the sandbox.
+fn sandbox_matches_filter(
+    item: &PodSandbox,
+    filter: &PodSandboxFilter,
+) -> bool {
+    if !filter.id.is_empty() && item.id != filter.id {
+        return false;
+    }
+    if let Some(state) = &filter.state
+        && item.state != state.state
+    {
+        return false;
+    }
+    filter.label_selector.iter().all(|(k, v)| item.labels.get(k) == Some(v))
 }
 
 #[tonic::async_trait]
@@ -100,78 +281,42 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         &self,
         request: Request<RunPodSandboxRequest>,
     ) -> Result<Response<RunPodSandboxResponse>, Status> {
-        // TODO: RuntimeServiceErrors
-
-        // Handle Request
         let r = request.into_inner();
-        // Handle Config
-        let config = r.config.expect("config from pod sandbox request");
-        // Check for Windows config (currently unsupported)
-        let windows = config.clone().windows;
-        if windows.is_some() {
-            panic!("Windows architecture is currently unsupported.") // TODO Unsure if we want to panic here?
+        let config =
+            r.config.ok_or(RuntimeServiceError::InvalidPodSandboxConfig {
+                reason: "missing config".to_string(),
+            })?;
+        if config.windows.is_some() {
+            return Err(RuntimeServiceError::InvalidPodSandboxConfig {
+                reason: "Windows sandboxes are not supported".to_string(),
+            }
+            .into());
+        }
+        if config.metadata.is_none() {
+            return Err(RuntimeServiceError::InvalidPodSandboxConfig {
+                reason: "missing metadata".to_string(),
+            }
+            .into());
         }
 
-        let mut sandboxes = self.sandboxes.lock().await;
-
-        // Extract the metadata (name, uid, etc)
-        let metadata = config.clone().metadata.expect("metadata from config");
-        let sandbox_id = metadata.name;
-        // Extract the Linux config (OCI and runtime parameters, security context, etc)
-        let _linux =
-            config.clone().linux.expect("linux from pod sandbox config");
-        let oci_builder =
-            AuraeOCIBuilder::new().overload_pod_sandbox_config(config);
+        // The runtime id is generated: the kubelet-provided metadata (name,
+        // uid, namespace, attempt) is not unique across k8s namespaces.
+        let sandbox_id = Uuid::new_v4().simple().to_string();
 
         // TODO Switch on "KernelSpec" which is a field that we will add to the RunPodSandboxRequest message
         // TODO Switch on KernelSpec (if exists) and toggle between "VM Mode" and "Container Mode"
         // TODO Switch on "WASM" which is a field that we will add to the RunPodSandboxRequest
         // TODO We made the decision to create a "KernelSpec" *name structure that will be how we distinguish between VMs and Containers
 
-        let sandbox = {
-            // Initialize a new container builder with the AURAE_SELF_IDENTIFIER name as the "init" container running a recursive Auraed
-            let container_builder = ContainerBuilder::new(
-                AURAE_SELF_IDENTIFIER.to_string(),
-                SyscallType::default(),
-            );
-
-            let bundle_path = crate::AURAED_RUNTIME
-                .get()
-                .expect("runtime")
-                .bundles_dir()
-                .join(AURAE_SELF_IDENTIFIER);
-
-            // Spawn auraed here
-            // TODO Check if sandbox already exists?
-            let _spawned = spawn_auraed_oci_to(
-                bundle_path.clone(),
-                oci_builder.build().expect("building pod oci spec"),
-            );
-
-            let pod_path = crate::AURAED_RUNTIME
-                .get()
-                .expect("runtime")
-                .pods_dir()
-                .join(sandbox_id.clone());
-
-            // Define the init container startup environment
-            let mut init_container = container_builder
-                .with_root_path(pod_path)
-                .expect("Setting pods directory")
-                .as_init(bundle_path)
-                .with_systemd(false)
-                .build()
-                .expect("failed building pod sandbox: ensure valid OCI spec and proper container starting point");
-
-            // Start the init container
-            init_container.start().expect("starting pod sandbox");
-
-            // Assemble the pod sandbox from the init container
-            let sandbox_builder =
-                SandboxBuilder::new(sandbox_id.clone(), init_container);
-            sandbox_builder.build()
-        };
-
+        let mut sandboxes = self.sandboxes.lock().await;
+        let sandbox =
+            match create_sandbox(&sandbox_id, config, r.runtime_handler) {
+                Ok(sandbox) => sandbox,
+                Err(e) => {
+                    cleanup_sandbox_dirs(&sandbox_id);
+                    return Err(e.into());
+                }
+            };
         sandboxes.add(sandbox_id.clone(), sandbox)?;
 
         Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id: sandbox_id }))
@@ -184,10 +329,33 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         let sandbox_id = request.into_inner().pod_sandbox_id;
 
         let mut sandboxes = self.sandboxes.lock().await;
-        let sandbox = sandboxes.get_mut(&sandbox_id)?;
-        sandbox.init.kill(SIGKILL, false).map_err(|e| {
-            RuntimeServiceError::KillError { sandbox_id, error: e.to_string() }
-        })?;
+        // Idempotent per the CRI contract: stopping an unknown or already
+        // stopped sandbox must succeed.
+        let Ok(sandbox) = sandboxes.get_mut(&sandbox_id) else {
+            return Ok(Response::new(StopPodSandboxResponse {}));
+        };
+        sandbox.refresh();
+        // Tenants live in sibling cgroups of the sandbox leaf, so killing
+        // the init container's cgroup does not reach them: stop each
+        // explicitly first, per the CRI contract that StopPodSandbox
+        // terminates all running containers in the sandbox.
+        for tenant in &mut sandbox.tenants {
+            tenant.refresh();
+            if tenant.cri_state() != ContainerState::ContainerExited
+                && let Err(e) = tenant.kill(SIGKILL)
+            {
+                warn!("failed to stop tenant of sandbox '{sandbox_id}': {e}");
+            }
+        }
+        if sandbox.init.can_kill() {
+            // TODO: graceful stop (SIGTERM, then SIGKILL after a timeout)
+            sandbox.init.kill(SIGKILL, true).map_err(|e| {
+                RuntimeServiceError::KillError {
+                    sandbox_id,
+                    error: e.to_string(),
+                }
+            })?;
+        }
         Ok(Response::new(StopPodSandboxResponse {}))
     }
 
@@ -197,14 +365,33 @@ impl runtime_service_server::RuntimeService for RuntimeService {
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
         let sandbox_id = request.into_inner().pod_sandbox_id;
         let mut sandboxes = self.sandboxes.lock().await;
-        if sandboxes.get(&sandbox_id)?.init.status()
-            != libcontainer::container::ContainerStatus::Stopped
-        {
-            return Err(
-                RuntimeServiceError::SandboxNotExited { sandbox_id }.into()
-            );
+        // Idempotent per the CRI contract: removing an unknown sandbox must
+        // succeed.
+        let Ok(sandbox) = sandboxes.get_mut(&sandbox_id) else {
+            return Ok(Response::new(RemovePodSandboxResponse {}));
+        };
+        sandbox.refresh();
+        // Remove all tenant containers first, per the CRI contract that
+        // removing a sandbox removes everything scheduled into it.
+        for tenant in &mut sandbox.tenants {
+            if let Err(e) = tenant.delete() {
+                warn!(
+                    "failed to remove tenant of sandbox '{sandbox_id}': {e}"
+                );
+            }
+            tenant.cleanup_dirs();
         }
+        sandbox.tenants.clear();
+        // Force removal per the CRI contract: delete kills a still-running
+        // init container, then removes the container state and its cgroup.
+        sandbox.init.delete(true).map_err(|e| {
+            RuntimeServiceError::RemoveError {
+                sandbox_id: sandbox_id.clone(),
+                error: e.to_string(),
+            }
+        })?;
         sandboxes.remove(&sandbox_id)?;
+        cleanup_sandbox_dirs(&sandbox_id);
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
 
@@ -212,40 +399,58 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         &self,
         request: Request<PodSandboxStatusRequest>,
     ) -> Result<Response<PodSandboxStatusResponse>, Status> {
-        let sandbox_id = request.into_inner().pod_sandbox_id;
-        let sandboxes = self.sandboxes.lock().await;
-        let state = sandboxes.get(&sandbox_id)?.init.status();
-        // FIXME: this needs to be mapped more correctly.
-        let container_status = proto::cri::ContainerStatus {
-            id: sandbox_id,
-            state: state as i32,
-            ..Default::default()
+        let r = request.into_inner();
+        let mut sandboxes = self.sandboxes.lock().await;
+        let sandbox = sandboxes.get_mut(&r.pod_sandbox_id)?;
+        sandbox.refresh();
+
+        let info = if r.verbose {
+            std::collections::HashMap::from([(
+                "info".to_string(),
+                serde_json::json!({
+                    "pid": sandbox.init.pid().map(|pid| pid.as_raw()),
+                    "initStatus": format!("{:?}", sandbox.init.status()),
+                })
+                .to_string(),
+            )])
+        } else {
+            Default::default()
         };
+
+        let containers_statuses = sandbox
+            .tenants
+            .iter_mut()
+            .map(|tenant| {
+                tenant.refresh();
+                tenant.status()
+            })
+            .collect();
         Ok(Response::new(PodSandboxStatusResponse {
-            status: None,
-            info: Default::default(),
-            containers_statuses: vec![container_status],
-            timestamp: Utc::now().timestamp(),
+            status: Some(sandbox.status()),
+            info,
+            containers_statuses,
+            timestamp: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
         }))
     }
 
     async fn list_pod_sandbox(
         &self,
-        _request: Request<ListPodSandboxRequest>,
+        request: Request<ListPodSandboxRequest>,
     ) -> Result<Response<ListPodSandboxResponse>, Status> {
-        // TODO: filter
-        let sandboxes = self.sandboxes.lock().await;
-        let all_sandboxes = sandboxes.list()?;
-        Ok(Response::new(ListPodSandboxResponse {
-            items: all_sandboxes
-                .iter()
-                .map(|s| PodSandbox {
-                    // TODO: other fields
-                    id: s.init.id().to_string(),
-                    ..Default::default()
-                })
-                .collect(),
-        }))
+        let filter = request.into_inner().filter;
+        let mut sandboxes = self.sandboxes.lock().await;
+        let items = sandboxes
+            .list_mut()
+            .into_iter()
+            .map(|sandbox| {
+                sandbox.refresh();
+                sandbox.to_pod_sandbox()
+            })
+            .filter(|item| {
+                filter.as_ref().is_none_or(|f| sandbox_matches_filter(item, f))
+            })
+            .collect();
+        Ok(Response::new(ListPodSandboxResponse { items }))
     }
 
     type StreamPodSandboxesStream =
@@ -260,47 +465,172 @@ impl runtime_service_server::RuntimeService for RuntimeService {
 
     async fn create_container(
         &self,
-        _request: Request<CreateContainerRequest>,
+        request: Request<CreateContainerRequest>,
     ) -> Result<Response<CreateContainerResponse>, Status> {
-        // Handle Request
-        // let r = request.into_inner();
-        // // Handle Config
-        // let config = r.config.expect("config from create container request");
-        // // Metadata
-        // let metadata = config.metadata.expect("metadata from config");
-        //
-        // // TODO: Pull sandbox from cache
-        // // TODO schedule as tenant container
+        let r = request.into_inner();
+        let config =
+            r.config.ok_or(RuntimeServiceError::InvalidContainerConfig {
+                reason: "missing config".to_string(),
+            })?;
+        if config.metadata.is_none() {
+            return Err(RuntimeServiceError::InvalidContainerConfig {
+                reason: "missing metadata".to_string(),
+            }
+            .into());
+        }
+        let image_ref = config
+            .image
+            .as_ref()
+            .map(|spec| spec.image.clone())
+            .filter(|image| !image.is_empty())
+            .ok_or(RuntimeServiceError::InvalidContainerConfig {
+                reason: "missing image reference".to_string(),
+            })?;
+        // The kubelet pulls before creating; an absent image is an error,
+        // never an implicit pull.
+        let image = self.images.resolve(&image_ref).await.ok_or_else(|| {
+            Status::not_found(format!(
+                "image '{image_ref}' is not present in the image store; \
+                 pull it first"
+            ))
+        })?;
 
-        Err(Status::unimplemented("CreateContainer is not implemented"))
+        let mut sandboxes = self.sandboxes.lock().await;
+        let sandbox = sandboxes.get_mut(&r.pod_sandbox_id)?;
+        sandbox.refresh();
+        if sandbox.state() != PodSandboxState::SandboxReady {
+            return Err(Status::failed_precondition(format!(
+                "sandbox '{}' is not ready",
+                r.pod_sandbox_id
+            )));
+        }
+        let init_pid = sandbox.init.pid().ok_or_else(|| {
+            Status::internal(format!(
+                "sandbox '{}' has no init pid",
+                r.pod_sandbox_id
+            ))
+        })?;
+
+        let tenant = TenantContainer::create(
+            SandboxContext {
+                sandbox_id: &sandbox.spec.id.clone(),
+                init_pid: init_pid.as_raw(),
+                sandbox_config: &sandbox.spec.config.clone(),
+            },
+            config,
+            &image,
+            &self.images,
+        )
+        .await?;
+        let container_id = tenant.id().to_string();
+        sandbox.tenants.push(tenant);
+        Ok(Response::new(CreateContainerResponse { container_id }))
     }
 
     async fn start_container(
         &self,
-        _request: Request<StartContainerRequest>,
+        request: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
-        Err(Status::unimplemented("StartContainer is not implemented"))
+        let container_id = request.into_inner().container_id;
+        let mut sandboxes = self.sandboxes.lock().await;
+        let tenant = sandboxes.get_tenant_mut(&container_id)?;
+        tenant.refresh();
+        if tenant.cri_state() != ContainerState::ContainerCreated {
+            return Err(Status::failed_precondition(format!(
+                "container '{container_id}' is not in created state"
+            )));
+        }
+        let pod_dir = crate::AURAED_RUNTIME
+            .get()
+            .map(|runtime| runtime.pods_dir().join(&tenant.spec.sandbox_id))
+            .ok_or_else(|| {
+                Status::internal("auraed runtime not initialized")
+            })?;
+        tenant.start(&pod_dir)?;
+        Ok(Response::new(StartContainerResponse {}))
     }
 
     async fn stop_container(
         &self,
-        _request: Request<StopContainerRequest>,
+        request: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
-        Err(Status::unimplemented("StopContainer is not implemented"))
+        let r = request.into_inner();
+        let graceful = r.timeout > 0;
+        {
+            let mut sandboxes = self.sandboxes.lock().await;
+            let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+            tenant.refresh();
+            // Idempotent per the CRI contract for already-stopped
+            // containers; a created-but-never-started container is killed
+            // outright.
+            if tenant.cri_state() == ContainerState::ContainerExited {
+                return Ok(Response::new(StopContainerResponse {}));
+            }
+            tenant.kill(if graceful { SIGTERM } else { SIGKILL })?;
+        }
+        if graceful {
+            let timeout =
+                std::time::Duration::from_secs(r.timeout.unsigned_abs());
+            if self.wait_container_exit(&r.container_id, timeout).await {
+                return Ok(Response::new(StopContainerResponse {}));
+            }
+            let mut sandboxes = self.sandboxes.lock().await;
+            if let Ok(tenant) = sandboxes.get_tenant_mut(&r.container_id) {
+                tenant.kill(SIGKILL)?;
+            }
+        }
+        // Bounded wait for the SIGKILL to land so the container is
+        // actually stopped when the call returns.
+        let _ = self
+            .wait_container_exit(
+                &r.container_id,
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        Ok(Response::new(StopContainerResponse {}))
     }
 
     async fn remove_container(
         &self,
-        _request: Request<RemoveContainerRequest>,
+        request: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
-        Err(Status::unimplemented("RemoveContainer is not implemented"))
+        let container_id = request.into_inner().container_id;
+        let mut sandboxes = self.sandboxes.lock().await;
+        // Idempotent per the CRI contract: removing an unknown container
+        // must succeed.
+        let Ok(tenant) = sandboxes.get_tenant_mut(&container_id) else {
+            return Ok(Response::new(RemoveContainerResponse {}));
+        };
+        tenant.refresh();
+        // Force removal per the CRI contract: a running container is
+        // killed, then its state, cgroup, and bundle are removed.
+        tenant.delete()?;
+        tenant.cleanup_dirs();
+        let sandbox_id = tenant.spec.sandbox_id.clone();
+        let sandbox = sandboxes.get_mut(&sandbox_id)?;
+        sandbox.tenants.retain(|tenant| tenant.id() != container_id);
+        Ok(Response::new(RemoveContainerResponse {}))
     }
 
     async fn list_containers(
         &self,
-        _request: Request<ListContainersRequest>,
+        request: Request<ListContainersRequest>,
     ) -> Result<Response<ListContainersResponse>, Status> {
-        Err(Status::unimplemented("ListContainers is not implemented"))
+        let filter = request.into_inner().filter;
+        let mut sandboxes = self.sandboxes.lock().await;
+        let containers = sandboxes
+            .list_tenants_mut()
+            .into_iter()
+            .map(|tenant| {
+                tenant.refresh();
+                &*tenant
+            })
+            .filter(|tenant| {
+                filter.as_ref().is_none_or(|f| tenant.matches_filter(f))
+            })
+            .map(|tenant| tenant.to_cri_container())
+            .collect();
+        Ok(Response::new(ListContainersResponse { containers }))
     }
 
     type StreamContainersStream =
@@ -524,5 +854,114 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         Err(Status::unimplemented(
             "UpdatePodSandboxResources is not implemented",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::cri::{PodSandboxState, PodSandboxStateValue};
+
+    fn pod_sandbox(
+        id: &str,
+        state: PodSandboxState,
+        labels: &[(&str, &str)],
+    ) -> PodSandbox {
+        PodSandbox {
+            id: id.to_string(),
+            state: state as i32,
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sandbox_filter_fields_are_anded() {
+        let item = pod_sandbox(
+            "sandbox-1",
+            PodSandboxState::SandboxReady,
+            &[("app", "nginx"), ("tier", "web")],
+        );
+
+        // Empty filter matches everything
+        assert!(sandbox_matches_filter(&item, &PodSandboxFilter::default()));
+
+        // Matching id, state, and label subset
+        assert!(sandbox_matches_filter(
+            &item,
+            &PodSandboxFilter {
+                id: "sandbox-1".to_string(),
+                state: Some(PodSandboxStateValue {
+                    state: PodSandboxState::SandboxReady as i32,
+                }),
+                label_selector: std::collections::HashMap::from([(
+                    "app".to_string(),
+                    "nginx".to_string(),
+                )]),
+            }
+        ));
+
+        // Wrong id
+        assert!(!sandbox_matches_filter(
+            &item,
+            &PodSandboxFilter { id: "other".to_string(), ..Default::default() }
+        ));
+
+        // Wrong state
+        assert!(!sandbox_matches_filter(
+            &item,
+            &PodSandboxFilter {
+                state: Some(PodSandboxStateValue {
+                    state: PodSandboxState::SandboxNotready as i32,
+                }),
+                ..Default::default()
+            }
+        ));
+
+        // Label present with different value
+        assert!(!sandbox_matches_filter(
+            &item,
+            &PodSandboxFilter {
+                label_selector: std::collections::HashMap::from([(
+                    "app".to_string(),
+                    "redis".to_string(),
+                )]),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn write_resolv_conf_renders_kubelet_dns_config() {
+        let bundle = std::env::temp_dir()
+            .join(format!("aurae-resolv-{}", Uuid::new_v4()));
+
+        write_resolv_conf(
+            &bundle,
+            &DnsConfig {
+                servers: vec!["10.96.0.10".to_string()],
+                searches: vec![
+                    "default.svc.cluster.local".to_string(),
+                    "svc.cluster.local".to_string(),
+                ],
+                options: vec!["ndots:5".to_string()],
+            },
+        )
+        .expect("writing resolv.conf");
+
+        let contents =
+            std::fs::read_to_string(bundle.join("rootfs/etc/resolv.conf"))
+                .expect("reading resolv.conf");
+        assert_eq!(
+            contents,
+            "nameserver 10.96.0.10\n\
+             search default.svc.cluster.local svc.cluster.local\n\
+             options ndots:5\n"
+        );
+
+        std::fs::remove_dir_all(&bundle).expect("removing test bundle");
     }
 }

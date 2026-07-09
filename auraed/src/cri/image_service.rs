@@ -42,22 +42,95 @@
  *                                                                            *
 \* -------------------------------------------------------------------------- */
 
+use chrono::Utc;
+use oci_client::secrets::RegistryAuth;
 use proto::cri::{
-    ImageFsInfoRequest, ImageFsInfoResponse, ImageStatusRequest,
-    ImageStatusResponse, ListImagesRequest, ListImagesResponse,
+    AuthConfig, FilesystemIdentifier, FilesystemUsage, Image,
+    ImageFsInfoRequest, ImageFsInfoResponse, ImageSpec, ImageStatusRequest,
+    ImageStatusResponse, Int64Value, ListImagesRequest, ListImagesResponse,
     PullImageRequest, PullImageResponse, RemoveImageRequest,
     RemoveImageResponse, StreamImagesRequest, StreamImagesResponse,
-    image_service_server,
+    UInt64Value, image_service_server,
 };
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing::{info, warn};
 
-#[derive(Debug, Clone, Default)]
-pub struct ImageService {}
+use super::image_store::{ImageRecord, ImageStore};
+
+#[derive(Debug, Clone)]
+pub struct ImageService {
+    // Shared across the clones serving the mTLS and CRI sockets.
+    store: Arc<ImageStore>,
+}
 
 impl ImageService {
     pub fn new() -> Self {
-        ImageService {}
+        let images_dir = crate::AURAED_RUNTIME
+            .get()
+            .map(|runtime| runtime.images_dir())
+            .unwrap_or_else(|| PathBuf::from("/var/run/aurae/images"));
+        ImageService { store: Arc::new(ImageStore::new(images_dir)) }
+    }
+}
+
+impl Default for ImageService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The image reference out of an `ImageSpec`, which every image RPC is
+/// keyed by.
+fn image_reference(spec: Option<ImageSpec>) -> Result<String, Status> {
+    match spec {
+        Some(spec) if !spec.image.is_empty() => Ok(spec.image),
+        _ => Err(Status::invalid_argument("no image reference provided")),
+    }
+}
+
+fn registry_auth(auth: Option<AuthConfig>) -> RegistryAuth {
+    match auth {
+        None => RegistryAuth::Anonymous,
+        Some(auth) if !auth.username.is_empty() => {
+            RegistryAuth::Basic(auth.username, auth.password)
+        }
+        Some(auth) if !auth.registry_token.is_empty() => {
+            RegistryAuth::Bearer(auth.registry_token)
+        }
+        Some(auth) if !auth.identity_token.is_empty() => {
+            RegistryAuth::Bearer(auth.identity_token)
+        }
+        Some(auth) => {
+            if !auth.auth.is_empty() {
+                // The base64 `auth` blob is not supported yet; registries
+                // needing it will reject the anonymous pull below.
+                warn!(
+                    "Ignoring unsupported base64 'auth' field in pull credentials"
+                );
+            }
+            RegistryAuth::Anonymous
+        }
+    }
+}
+
+impl From<ImageRecord> for Image {
+    fn from(record: ImageRecord) -> Self {
+        Image {
+            spec: Some(ImageSpec {
+                image: record.id.clone(),
+                ..ImageSpec::default()
+            }),
+            id: record.id,
+            repo_tags: record.repo_tags,
+            repo_digests: record.repo_digests,
+            size: record.size,
+            uid: record.uid.map(|value| Int64Value { value }),
+            username: record.username,
+            pinned: false,
+        }
     }
 }
 
@@ -65,9 +138,18 @@ impl ImageService {
 impl image_service_server::ImageService for ImageService {
     async fn list_images(
         &self,
-        _request: Request<ListImagesRequest>,
+        request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
-        Err(Status::unimplemented("ListImages is not implemented"))
+        let filter = request.into_inner().filter.and_then(|f| f.image);
+        let images = match filter {
+            Some(spec) if !spec.image.is_empty() => {
+                self.store.resolve(&spec.image).await.into_iter().collect()
+            }
+            _ => self.store.list().await,
+        };
+        Ok(Response::new(ListImagesResponse {
+            images: images.into_iter().map(Image::from).collect(),
+        }))
     }
 
     type StreamImagesStream =
@@ -82,29 +164,62 @@ impl image_service_server::ImageService for ImageService {
 
     async fn image_status(
         &self,
-        _request: Request<ImageStatusRequest>,
+        request: Request<ImageStatusRequest>,
     ) -> Result<Response<ImageStatusResponse>, Status> {
-        Err(Status::unimplemented("ImageStatus is not implemented"))
+        let image_ref = image_reference(request.into_inner().image)?;
+        // Per the CRI contract an unknown image is not an error: the
+        // response simply carries no image.
+        let image = self.store.resolve(&image_ref).await.map(Image::from);
+        Ok(Response::new(ImageStatusResponse {
+            image,
+            info: Default::default(),
+        }))
     }
 
     async fn pull_image(
         &self,
-        _request: Request<PullImageRequest>,
+        request: Request<PullImageRequest>,
     ) -> Result<Response<PullImageResponse>, Status> {
-        Err(Status::unimplemented("PullImage is not implemented"))
+        let request = request.into_inner();
+        let image_ref = image_reference(request.image)?;
+        let auth = registry_auth(request.auth);
+        info!("Pulling image '{image_ref}'");
+        let image_id = self.store.pull(&image_ref, &auth).await?;
+        info!("Pulled image '{image_ref}' ({image_id})");
+        Ok(Response::new(PullImageResponse { image_ref: image_id }))
     }
 
     async fn remove_image(
         &self,
-        _request: Request<RemoveImageRequest>,
+        request: Request<RemoveImageRequest>,
     ) -> Result<Response<RemoveImageResponse>, Status> {
-        Err(Status::unimplemented("RemoveImage is not implemented"))
+        let image_ref = image_reference(request.into_inner().image)?;
+        self.store.remove(&image_ref).await?;
+        Ok(Response::new(RemoveImageResponse {}))
     }
 
     async fn image_fs_info(
         &self,
         _request: Request<ImageFsInfoRequest>,
     ) -> Result<Response<ImageFsInfoResponse>, Status> {
-        Err(Status::unimplemented("ImageFsInfo is not implemented"))
+        let store = self.store.clone();
+        let (used_bytes, inodes_used) =
+            tokio::task::spawn_blocking(move || store.disk_usage())
+                .await
+                .map_err(|e| {
+                    Status::internal(format!("image fs scan failed: {e}"))
+                })?;
+        let image_filesystems = vec![FilesystemUsage {
+            timestamp: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            fs_id: Some(FilesystemIdentifier {
+                mountpoint: self.store.root().display().to_string(),
+            }),
+            used_bytes: Some(UInt64Value { value: used_bytes }),
+            inodes_used: Some(UInt64Value { value: inodes_used }),
+        }];
+        Ok(Response::new(ImageFsInfoResponse {
+            image_filesystems,
+            container_filesystems: vec![],
+        }))
     }
 }
