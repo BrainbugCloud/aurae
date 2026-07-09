@@ -253,6 +253,10 @@ else
 	sudo -E ./hack/cri-conformance.sh
 endif
 
+.PHONY: cri-conformance-cluster
+cri-conformance-cluster: ## Run the CRI validation suite inside a privileged cluster pod (no local root needed)
+	./hack/cri-conformance-cluster.sh
+
 #------------------------------------------------------------------------------#
 
 # Commands for not auraed

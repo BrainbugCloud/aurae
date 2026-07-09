@@ -402,6 +402,29 @@ Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
       validation hitting the graceful `ImageFsInfo … Unimplemented`
       (baseline expected for Phase 1; JUnit report + logs in
       `target/critest/`; passing specs begin with Phase 2/3 work)
+- [x] Phase 1b: `hack/cri-conformance-cluster.sh` added — idempotent
+      one-shot cluster harness that creates the privileged pod, streams
+      artifacts in, runs `hack/cri-conformance.sh`, streams results out,
+      and deletes the pod; plus a `make cri-conformance-cluster` target
+- [x] Phase 1b: privileged root pod created on a bb-k8s arm64 node
+      (namespace `agent-sandbox-system`, `ubuntu:24.04`,
+      `privileged: true`, pinned via `nodeName`, arch auto-detected from
+      the node to pick binary/tarball flavors)
+- [x] Phase 1b: test artifacts copied into the pod (auraed musl binary,
+      `hack/cri-conformance.sh`, PKI material, cri-tools v1.36.0
+      critest/crictl) — streamed over `kubectl exec` stdin since the repo
+      volume is namespace-scoped RWO; cri-tools tarballs cached under
+      `target/cri-tools/`
+- [x] Phase 1b: `hack/cri-conformance.sh` executed inside the pod via the
+      cluster script — crictl smoke passes (`Version` → auraed/v1),
+      critest full suite runs without panicking the daemon (0 passed /
+      117 failed / 5 skipped — the expected Phase 1 baseline)
+- [x] Phase 1b: results copied back from the pod to `target/critest/`
+      (`junit_01.xml` JUnit report + `critest-cluster-run.log` full run
+      log)
+- [x] Phase 1b: pod cleaned up after the run (deleted on script exit via
+      trap; leftover pods from aborted runs removed at start for
+      idempotency)
 
 ## Code Pointers
 
