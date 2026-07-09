@@ -248,10 +248,13 @@ sudo critest \
   --ginkgo.focus "PodSandbox"
 
 # 5. Full run + JUnit report for tracking
+#    (--report-dir alone produces nothing since the cri-tools ginkgo v2
+#     migration; the JUnit file must be requested explicitly)
 sudo critest \
   --runtime-endpoint unix:///var/run/aurae/cri.sock \
   --image-endpoint  unix:///var/run/aurae/cri.sock \
-  --report-dir ./target/critest
+  --report-dir ./target/critest \
+  --ginkgo.junit-report ./target/critest/junit_01.xml
 ```
 
 Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
@@ -369,9 +372,14 @@ Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
 - [x] Phase 1: `hack/cri-conformance.sh` added (starts auraed with the CRI
       socket, crictl smoke test, critest with JUnit report) plus a
       `make cri-conformance` target
-- [ ] Phase 1: crictl/critest executed against auraed on a root-capable
-      host (requires root + cri-tools v1.36.x; not possible in this
-      environment)
+- [x] Phase 1: crictl/critest executed against auraed on a root-capable
+      host (privileged arm64 pod, root, cri-tools v1.36.0): crictl smoke
+      test passes (`Version` → auraed/v1, `Status` → conditions); full
+      critest suite runs without panicking the daemon — 0 passed /
+      117 failed / 5 skipped, every failure the suite's connection
+      validation hitting the graceful `ImageFsInfo … Unimplemented`
+      (baseline expected for Phase 1; JUnit report + logs in
+      `target/critest/`; passing specs begin with Phase 2/3 work)
 
 ## Code Pointers
 

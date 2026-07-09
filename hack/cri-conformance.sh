@@ -95,10 +95,13 @@ crictl --runtime-endpoint "${CRI_ENDPOINT}" info || true
 
 echo "--- critest ---"
 mkdir -p "${REPORT_DIR}"
+# --report-dir alone stopped producing reports after the cri-tools ginkgo v2
+# migration; the JUnit file must be requested explicitly via the ginkgo flag.
 CRITEST_ARGS=(
     --runtime-endpoint "${CRI_ENDPOINT}"
     --image-endpoint "${CRI_ENDPOINT}"
     --report-dir "${REPORT_DIR}"
+    --ginkgo.junit-report "${REPORT_DIR}/junit_01.xml"
 )
 if [ -n "${GINKGO_FOCUS}" ]; then
     CRITEST_ARGS+=(--ginkgo.focus "${GINKGO_FOCUS}")
