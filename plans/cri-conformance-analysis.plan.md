@@ -177,6 +177,28 @@ implementation phases to make conformance testing possible and tracked.
 5. **Add `hack/cri-conformance.sh`** implementing the run recipe below, plus a
    `make cri-conformance` target.
 
+### Phase 1b — Cluster-based CRI conformance harness
+
+1. **Create a privileged root pod** on bb-k8s (arm64 node) that serves as
+   the CRI test environment — mounts the working aURAE repo, has cgroup
+   access, and runs with `privileged: true` so it can start auraed and
+   drive the kubelet-equivalent CRI test.
+2. **Copy test artifacts** into the pod via `kubectl cp`:
+   - the built `auraed` binary (`target/aarch64-unknown-linux-musl/debug/auraed`)
+   - `hack/cri-conformance.sh`
+   - `cri-tools` binaries (`critest`, `crictl` v1.36.0 arm64)
+3. **Execute `hack/cri-conformance.sh`** inside the privileged pod — the
+   script starts auraed with `--cri-socket`, runs `crictl` smoke tests,
+   then runs `critest` with JUnit report output.
+4. **Copy test artifacts back** from the pod via `kubectl cp` — the JUnit
+   report (`target/critest/junit_01.xml`) and full run logs to the host for
+   CI tracking.
+5. **Clean up the pod** after the test run completes (delete the pod and any
+   associated namespace/namespace-level resources created for the test run).
+6. **Add `hack/cri-conformance-cluster.sh`** that encapsulates the full
+   cluster-based test: create the privileged pod, copy artifacts in, run,
+   copy results out, clean up — all in one idempotent script.
+
 ### Phase 2 — Pod sandbox conformance
 
 1. Fix `RunPodSandbox`: honor `PodSandboxConfig` (implement
