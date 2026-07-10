@@ -58,3 +58,26 @@ mod sandbox_cache;
 /// container (each sandbox gets its own container root under
 /// `pods_dir()/<sandbox_id>/`, so the shared id cannot collide).
 pub(crate) const AURAE_SELF_IDENTIFIER: &str = "_aurae";
+
+/// Render the kubelet's pod DNS config into a rootfs as /etc/resolv.conf.
+/// Applied to the sandbox init container and every tenant container.
+pub(crate) fn write_resolv_conf(
+    rootfs: &std::path::Path,
+    dns_config: &proto::cri::DnsConfig,
+) -> std::io::Result<()> {
+    let mut contents = String::new();
+    for server in &dns_config.servers {
+        contents.push_str(&format!("nameserver {server}\n"));
+    }
+    if !dns_config.searches.is_empty() {
+        contents
+            .push_str(&format!("search {}\n", dns_config.searches.join(" ")));
+    }
+    if !dns_config.options.is_empty() {
+        contents
+            .push_str(&format!("options {}\n", dns_config.options.join(" ")));
+    }
+    let etc = rootfs.join("etc");
+    std::fs::create_dir_all(&etc)?;
+    std::fs::write(etc.join("resolv.conf"), contents)
+}

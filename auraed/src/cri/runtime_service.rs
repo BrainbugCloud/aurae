@@ -13,7 +13,9 @@
  * SPDX-License-Identifier: Apache-2.0                                        *
 \* -------------------------------------------------------------------------- */
 
-use crate::cri::container::{SandboxContext, TenantContainer};
+use crate::cri::container::{
+    SandboxContext, TenantContainer, cgroup_dir_of_pid,
+};
 use crate::cri::image_store::ImageStore;
 use crate::cri::oci::AuraeOCIBuilder;
 use crate::cri::sandbox::{Sandbox, SandboxSpec};
@@ -29,7 +31,7 @@ use proto::cri::{
     ContainerState, ContainerStats, ContainerStatsFilter,
     ContainerStatsRequest, ContainerStatsResponse, ContainerStatusRequest,
     ContainerStatusResponse, CpuUsage, CreateContainerRequest,
-    CreateContainerResponse, DnsConfig, ExecRequest, ExecResponse,
+    CreateContainerResponse, ExecRequest, ExecResponse,
     ExecSyncRequest, ExecSyncResponse, FilesystemIdentifier, FilesystemUsage,
     GetEventsRequest, IoUsage, ListContainerStatsRequest,
     ListContainerStatsResponse, ListContainersRequest, ListContainersResponse,
@@ -57,7 +59,7 @@ use proto::cri::{
     UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest,
     VersionResponse, runtime_service_server,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
@@ -182,7 +184,7 @@ fn create_sandbox(
         .map_err(|e| create_error(e.to_string()))?;
 
     if let Some(dns_config) = &config.dns_config {
-        write_resolv_conf(&bundle_path, dns_config)
+        super::write_resolv_conf(&bundle_path.join("rootfs"), dns_config)
             .map_err(|e| create_error(format!("writing resolv.conf: {e}")))?;
     }
 
@@ -219,29 +221,6 @@ fn cleanup_sandbox_dirs(sandbox_id: &str) {
         let _ = std::fs::remove_dir_all(runtime.pods_dir().join(sandbox_id));
         let _ = std::fs::remove_dir_all(runtime.bundles_dir().join(sandbox_id));
     }
-}
-
-/// Render the kubelet's DNS config into the sandbox bundle as
-/// /etc/resolv.conf.
-fn write_resolv_conf(
-    bundle_path: &Path,
-    dns_config: &DnsConfig,
-) -> std::io::Result<()> {
-    let mut contents = String::new();
-    for server in &dns_config.servers {
-        contents.push_str(&format!("nameserver {server}\n"));
-    }
-    if !dns_config.searches.is_empty() {
-        contents
-            .push_str(&format!("search {}\n", dns_config.searches.join(" ")));
-    }
-    if !dns_config.options.is_empty() {
-        contents
-            .push_str(&format!("options {}\n", dns_config.options.join(" ")));
-    }
-    let etc = bundle_path.join("rootfs/etc");
-    std::fs::create_dir_all(&etc)?;
-    std::fs::write(etc.join("resolv.conf"), contents)
 }
 
 /// All `PodSandboxFilter` fields are ANDed; every label in the selector
@@ -700,10 +679,9 @@ impl runtime_service_server::RuntimeService for RuntimeService {
             return Err(Status::invalid_argument("command is empty"));
         }
 
-        // The tenant runs in its own mount and PID namespaces (joining the
-        // sandbox's net/ipc/uts), so entering its init process's namespaces
-        // puts the command inside the container, rootfs included.
-        let pid = {
+        // Resolve everything under the lock, then run the exec without
+        // it: an exec can legitimately take up to its full CRI timeout.
+        let (pod_dir, bundle_dir) = {
             let mut sandboxes = self.sandboxes.lock().await;
             let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
             tenant.refresh();
@@ -713,47 +691,41 @@ impl runtime_service_server::RuntimeService for RuntimeService {
                     r.container_id
                 )));
             }
-            tenant.container.pid().ok_or_else(|| {
-                Status::internal(format!(
-                    "container '{}' has no init pid",
-                    r.container_id
-                ))
-            })?
+            let runtime = crate::AURAED_RUNTIME.get().ok_or_else(|| {
+                Status::internal("auraed runtime not initialized")
+            })?;
+            (
+                runtime.pods_dir().join(&tenant.spec.sandbox_id),
+                tenant.bundle_dir().ok_or_else(|| {
+                    Status::internal("auraed runtime not initialized")
+                })?,
+            )
         };
 
-        let mut command = tokio::process::Command::new("nsenter");
-        let _ = command
-            .arg("--target")
-            .arg(pid.as_raw().to_string())
-            .args(["--mount", "--pid", "--net", "--uts", "--ipc"])
-            .arg("--")
-            .arg(&r.cmd[0])
-            .args(&r.cmd[1..])
-            .kill_on_drop(true);
-
         // The CRI timeout is in seconds; 0 means no timeout.
-        let output = command.output();
-        let output = if r.timeout > 0 {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(r.timeout.unsigned_abs()),
-                output,
-            )
-            .await
-            .map_err(|_| {
-                Status::deadline_exceeded(format!(
-                    "exec in container '{}' timed out after {}s",
-                    r.container_id, r.timeout
-                ))
-            })?
-        } else {
-            output.await
-        }
-        .map_err(|e| Status::internal(format!("exec failed: {e}")))?;
+        let timeout = (r.timeout > 0).then(|| {
+            std::time::Duration::from_secs(r.timeout.unsigned_abs())
+        });
+        let result = crate::cri::container::tenant_exec(
+            r.container_id.clone(),
+            pod_dir,
+            bundle_dir,
+            r.cmd,
+            timeout,
+        )
+        .await
+        .map_err(Status::internal)?;
 
+        if result.timed_out {
+            return Err(Status::deadline_exceeded(format!(
+                "exec in container '{}' timed out after {}s",
+                r.container_id, r.timeout
+            )));
+        }
         Ok(Response::new(ExecSyncResponse {
-            stdout: Bytes::from(output.stdout),
-            stderr: Bytes::from(output.stderr),
-            exit_code: output.status.code().unwrap_or(-1),
+            stdout: Bytes::from(result.stdout),
+            stderr: Bytes::from(result.stderr),
+            exit_code: result.exit_code,
         }))
     }
 
@@ -891,9 +863,21 @@ impl runtime_service_server::RuntimeService for RuntimeService {
             Default::default()
         };
 
+        // Feature declaration for the default (unnamed) runtime handler:
+        // recursive readonly mounts are implemented (rbind+ro is applied
+        // recursively via mount_setattr).
+        let runtime_handlers = vec![proto::cri::RuntimeHandler {
+            name: String::new(),
+            features: Some(proto::cri::RuntimeHandlerFeatures {
+                recursive_read_only_mounts: true,
+                user_namespaces: false,
+            }),
+        }];
+
         Ok(Response::new(StatusResponse {
             status: Some(RuntimeStatus { conditions }),
             info,
+            runtime_handlers,
             ..Default::default()
         }))
     }
@@ -1003,15 +987,6 @@ fn stats_filter_matches(
         .all(|(k, v)| tenant.spec.config.labels.get(k) == Some(v))
 }
 
-/// The cgroup v2 directory of a process, resolved from
-/// `/proc/<pid>/cgroup` (the `0::/<path>` line on a cgroup v2 host).
-fn cgroup_dir_of_pid(pid: i32) -> Option<PathBuf> {
-    let contents =
-        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = contents.lines().find_map(|line| line.strip_prefix("0::"))?;
-    Some(Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/')))
-}
-
 /// Read cgroup v2 accounting into the CRI usage messages. Missing files
 /// (no cgroup, stopped container, missing controllers) read as zeros.
 fn read_cgroup_stats(
@@ -1119,7 +1094,7 @@ fn walk_dir(path: &Path, visit: &mut dyn FnMut(std::fs::Metadata)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::cri::{PodSandboxState, PodSandboxStateValue};
+    use proto::cri::{DnsConfig, PodSandboxState, PodSandboxStateValue};
 
     fn pod_sandbox(
         id: &str,
@@ -1195,11 +1170,11 @@ mod tests {
 
     #[test]
     fn write_resolv_conf_renders_kubelet_dns_config() {
-        let bundle = std::env::temp_dir()
+        let rootfs = std::env::temp_dir()
             .join(format!("aurae-resolv-{}", Uuid::new_v4()));
 
-        write_resolv_conf(
-            &bundle,
+        crate::cri::write_resolv_conf(
+            &rootfs,
             &DnsConfig {
                 servers: vec!["10.96.0.10".to_string()],
                 searches: vec![
@@ -1212,7 +1187,7 @@ mod tests {
         .expect("writing resolv.conf");
 
         let contents =
-            std::fs::read_to_string(bundle.join("rootfs/etc/resolv.conf"))
+            std::fs::read_to_string(rootfs.join("etc/resolv.conf"))
                 .expect("reading resolv.conf");
         assert_eq!(
             contents,
@@ -1221,6 +1196,6 @@ mod tests {
              options ndots:5\n"
         );
 
-        std::fs::remove_dir_all(&bundle).expect("removing test bundle");
+        std::fs::remove_dir_all(&rootfs).expect("removing test bundle");
     }
 }

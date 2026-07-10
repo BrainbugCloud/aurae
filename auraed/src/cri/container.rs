@@ -32,6 +32,7 @@ use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::container::{Container, ContainerStatus};
 use libcontainer::syscall::syscall::SyscallType;
 use nix::errno::Errno;
+use nix::libc;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
@@ -152,8 +153,14 @@ pub struct TenantRuntimeState {
     pub finished_at: i64,
     /// Exit code; meaningful only when `finished_at != 0`.
     pub exit_code: i32,
-    /// CamelCase reason per the CRI contract: Completed, Error, Unknown.
+    /// CamelCase reason per the CRI contract: Completed, Error, OOMKilled,
+    /// Unknown.
     pub reason: String,
+    /// The container's cgroup v2 directory, captured at start so the exit
+    /// waiter can distinguish an OOM kill from a plain SIGKILL after the
+    /// process is gone.
+    #[serde(default)]
+    pub cgroup_dir: String,
 }
 
 /// On-disk form of a tenant container: spec + last observed state.
@@ -211,8 +218,9 @@ impl TenantContainer {
             &container_id,
         );
 
+        let rootfs = bundle.join("rootfs");
         images
-            .unpack(image, &bundle.join("rootfs"))
+            .unpack(image, &rootfs)
             .await
             .map_err(|e| create_error(e.to_string()))?;
         let exec_config = images
@@ -220,8 +228,15 @@ impl TenantContainer {
             .await
             .map_err(|e| create_error(e.to_string()))?;
 
-        let oci_spec =
-            build_tenant_spec(&sandbox, &config, &exec_config, image.uid)
+        // The kubelet's pod-level DNS config applies to every container in
+        // the sandbox, not just the sandbox init.
+        if let Some(dns_config) = &sandbox.sandbox_config.dns_config {
+            super::write_resolv_conf(&rootfs, dns_config)
+                .map_err(|e| create_error(format!("writing resolv.conf: {e}")))?;
+        }
+
+        let TenantOciSpec { spec: oci_spec, nonrecursive_ro } =
+            build_tenant_spec(&sandbox, &config, &exec_config, image, &rootfs)
                 .map_err(|e| create_error(e.to_string()))?;
         let config_json = serde_json::to_vec_pretty(&oci_spec)
             .map_err(|e| create_error(e.to_string()))?;
@@ -233,14 +248,14 @@ impl TenantContainer {
         let log = log_sink(&sandbox, &config)
             .await
             .map_err(|e| create_error(e.to_string()))?;
-        let (stdout_pump, stdout_fd) =
+        let (mut stdout_pump, stdout_fd) =
             LogSink::stdio_pipe().map_err(|e| create_error(e.to_string()))?;
-        let (stderr_pump, stderr_fd) =
+        let (mut stderr_pump, stderr_fd) =
             LogSink::stdio_pipe().map_err(|e| create_error(e.to_string()))?;
 
         // register_spawn keeps the global SIGCHLD reaper from consuming
         // the init process's exit status before the waiter can record it.
-        let (container, managed_pid) = pid_registry::register_spawn(
+        let spawned = pid_registry::register_spawn(
             || {
                 ContainerBuilder::new(
                     container_id.clone(),
@@ -254,8 +269,34 @@ impl TenantContainer {
                 .build()
             },
             |container: &Container| container.pid(),
-        )
-        .map_err(|e| create_error(e.to_string()))?;
+        );
+        let (container, managed_pid) = match spawned {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                // The libcontainer init process reports failures through
+                // its (our) tracing subscriber, whose output lands on the
+                // container's redirected stdio — the only place the real
+                // errno survives. Capture it into the error.
+                let captured =
+                    capture_stdio(&mut stdout_pump, &mut stderr_pump).await;
+                return Err(create_error(if captured.is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{e}: {captured}")
+                }));
+            }
+        };
+
+        // Non-recursively readonly mounts cannot be expressed in the OCI
+        // spec youki implements (rbind+ro is applied recursively), so the
+        // affected mounts are created writable and remounted read-only,
+        // top mount only, inside the created (not yet started) container.
+        if !nonrecursive_ro.is_empty()
+            && let Some(pid) = container.pid()
+        {
+            remount_readonly_nonrecursive(pid.as_raw(), &nonrecursive_ro)
+                .map_err(create_error)?;
+        }
 
         if let Some(sink) = &log {
             sink.pump(stdout_pump, "stdout");
@@ -401,6 +442,12 @@ impl TenantContainer {
                 self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.started_at =
                 Utc::now().timestamp_nanos_opt().unwrap_or_default();
+            state.cgroup_dir = self
+                .container
+                .pid()
+                .and_then(|pid| cgroup_dir_of_pid(pid.as_raw()))
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default();
         }
         self.save(pod_dir)
     }
@@ -512,16 +559,20 @@ impl TenantContainer {
             .map_err(|e| persist_error(e.to_string()))
     }
 
-    /// The container's writable layer: the rootfs inside its OCI bundle.
-    pub fn bundle_rootfs(&self) -> Option<PathBuf> {
+    /// The container's OCI bundle directory (config.json + rootfs).
+    pub fn bundle_dir(&self) -> Option<PathBuf> {
         crate::AURAED_RUNTIME.get().map(|runtime| {
             tenant_bundle_dir(
                 &runtime.bundles_dir(),
                 &self.spec.sandbox_id,
                 &self.spec.id,
             )
-            .join("rootfs")
         })
+    }
+
+    /// The container's writable layer: the rootfs inside its OCI bundle.
+    pub fn bundle_rootfs(&self) -> Option<PathBuf> {
+        self.bundle_dir().map(|bundle| bundle.join("rootfs"))
     }
 
     /// Remove the container's on-disk footprint: record file and bundle.
@@ -615,7 +666,13 @@ fn spawn_exit_waiter(
             state.finished_at =
                 Utc::now().timestamp_nanos_opt().unwrap_or_default();
             state.exit_code = exit_code;
-            state.reason = reason.to_string();
+            // A non-zero exit whose cgroup recorded an OOM kill is
+            // reported as OOMKilled, the reason the kubelet keys on.
+            state.reason = if exit_code != 0 && oom_killed(&state.cgroup_dir) {
+                "OOMKilled".to_string()
+            } else {
+                reason.to_string()
+            };
             state.clone()
         };
         let record = TenantRecord { spec, state: recorded };
@@ -633,6 +690,16 @@ fn spawn_exit_waiter(
     });
 }
 
+/// The OCI runtime spec for a tenant container plus the mount fixups that
+/// cannot be expressed in the spec itself.
+struct TenantOciSpec {
+    spec: Spec,
+    /// Container paths of readonly mounts with `recursive_read_only`
+    /// unset: mounted writable and remounted read-only (top mount only)
+    /// after the container is created.
+    nonrecursive_ro: Vec<String>,
+}
+
 /// Build the OCI runtime spec for a tenant container: the kubelet's
 /// `ContainerConfig` layered over the image's execution defaults, joining
 /// the sandbox init container's network/IPC/UTS namespaces.
@@ -640,8 +707,9 @@ fn build_tenant_spec(
     sandbox: &SandboxContext<'_>,
     config: &ContainerConfig,
     image: &ImageExecConfig,
-    image_uid: Option<i64>,
-) -> std::result::Result<Spec, OciSpecError> {
+    image_record: &ImageRecord,
+    rootfs: &Path,
+) -> std::result::Result<TenantOciSpec, OciSpecError> {
     let security_context =
         config.linux.as_ref().and_then(|linux| linux.security_context.as_ref());
     let privileged = security_context.is_some_and(|sc| sc.privileged);
@@ -656,9 +724,20 @@ fn build_tenant_spec(
         "/".to_string()
     };
 
-    // uid/gid: the kubelet's security context wins, then the image's
-    // numeric user, then root. (Resolving image user *names* requires
-    // reading /etc/passwd from the rootfs; not supported yet.)
+    // uid/gid: the kubelet's numeric security context wins, then its
+    // user name (which MUST resolve in the image per the CRI contract),
+    // then the image's own user (numeric or resolved name), then root.
+    let run_as_group = match security_context.and_then(|sc| sc.run_as_group) {
+        Some(run_as_group) => {
+            Some(u32::try_from(run_as_group.value).map_err(|_| {
+                OciSpecError::Other(format!(
+                    "invalid run_as_group gid: {}",
+                    run_as_group.value
+                ))
+            })?)
+        }
+        None => None,
+    };
     let (uid, gid) = match security_context.and_then(|sc| sc.run_as_user) {
         Some(run_as_user) => {
             let uid = u32::try_from(run_as_user.value).map_err(|_| {
@@ -667,28 +746,40 @@ fn build_tenant_spec(
                     run_as_user.value
                 ))
             })?;
-            let gid = match security_context.and_then(|sc| sc.run_as_group) {
-                Some(run_as_group) => u32::try_from(run_as_group.value)
-                    .map_err(|_| {
-                        OciSpecError::Other(format!(
-                            "invalid run_as_group gid: {}",
-                            run_as_group.value
-                        ))
-                    })?,
-                None => uid,
-            };
-            (uid, gid)
+            (uid, run_as_group.unwrap_or(uid))
         }
-        None => {
-            if security_context.and_then(|sc| sc.run_as_group).is_some() {
-                return Err(OciSpecError::Other(
-                    "run_as_group requires run_as_user".to_string(),
-                ));
+        None => match security_context
+            .map(|sc| sc.run_as_username.as_str())
+            .filter(|name| !name.is_empty())
+        {
+            Some(username) => {
+                let (uid, passwd_gid) = resolve_passwd_user(rootfs, username)
+                    .ok_or_else(|| {
+                    OciSpecError::Other(format!(
+                        "run_as_username '{username}' not found in the \
+                         image's /etc/passwd"
+                    ))
+                })?;
+                (uid, run_as_group.unwrap_or(passwd_gid))
             }
-            let uid =
-                image_uid.and_then(|uid| u32::try_from(uid).ok()).unwrap_or(0);
-            (uid, uid)
-        }
+            None => {
+                if run_as_group.is_some() {
+                    return Err(OciSpecError::Other(
+                        "run_as_group requires run_as_user or run_as_username"
+                            .to_string(),
+                    ));
+                }
+                match image_record.uid.and_then(|uid| u32::try_from(uid).ok())
+                {
+                    Some(uid) => (uid, uid),
+                    None if !image_record.username.is_empty() => {
+                        resolve_passwd_user(rootfs, &image_record.username)
+                            .unwrap_or((0, 0))
+                    }
+                    None => (0, 0),
+                }
+            }
+        },
     };
     let additional_gids: Vec<u32> = security_context
         .map(|sc| {
@@ -736,8 +827,12 @@ fn build_tenant_spec(
     let readonly_rootfs = security_context.is_some_and(|sc| sc.readonly_rootfs);
 
     let mut mounts = default_tenant_mounts(privileged);
+    let mut nonrecursive_ro = Vec::new();
     for mount in &config.mounts {
         mounts.push(cri_mount_to_oci(mount)?);
+        if mount.readonly && !mount.recursive_read_only {
+            nonrecursive_ro.push(mount.container_path.clone());
+        }
     }
 
     let namespaces = tenant_namespaces(
@@ -785,7 +880,7 @@ fn build_tenant_spec(
             .readonly_paths(readonly_paths);
     }
 
-    SpecBuilder::default()
+    let spec = SpecBuilder::default()
         .version("1.0.2-dev")
         .root(
             RootBuilder::default()
@@ -797,7 +892,317 @@ fn build_tenant_spec(
         .process(process)
         .annotations(config.annotations.clone())
         .linux(linux_builder.build()?)
-        .build()
+        .build()?;
+    Ok(TenantOciSpec { spec, nonrecursive_ro })
+}
+
+/// The captured result of a synchronous in-container exec.
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The command outlived the caller's deadline and was killed.
+    pub timed_out: bool,
+}
+
+/// The identity a tenant exec must assume, read from the container's OCI
+/// bundle spec. The libcontainer tenant builder derives namespaces,
+/// capabilities, and cgroup from the container, but defaults the process
+/// identity to root unless told otherwise.
+struct BundleProcess {
+    uid: u32,
+    gid: u32,
+    additional_gids: Vec<u32>,
+    env: std::collections::HashMap<String, String>,
+    cwd: PathBuf,
+    no_new_privileges: bool,
+}
+
+fn read_bundle_process(
+    bundle_dir: &Path,
+) -> std::result::Result<BundleProcess, String> {
+    let contents = std::fs::read(bundle_dir.join("config.json"))
+        .map_err(|e| format!("reading bundle spec: {e}"))?;
+    let spec: Spec = serde_json::from_slice(&contents)
+        .map_err(|e| format!("parsing bundle spec: {e}"))?;
+    let process = spec
+        .process()
+        .as_ref()
+        .ok_or_else(|| "bundle spec has no process".to_string())?;
+    Ok(BundleProcess {
+        uid: process.user().uid(),
+        gid: process.user().gid(),
+        additional_gids: process
+            .user()
+            .additional_gids()
+            .clone()
+            .unwrap_or_default(),
+        env: process
+            .env()
+            .iter()
+            .flatten()
+            .filter_map(|entry| {
+                entry.split_once('=').map(|(k, v)| (k.into(), v.into()))
+            })
+            .collect(),
+        cwd: process.cwd().clone(),
+        no_new_privileges: process.no_new_privileges().unwrap_or(false),
+    })
+}
+
+/// Run a command to completion inside a running container as a
+/// libcontainer tenant process: it joins the container's namespaces and
+/// cgroup and runs with the container's user, groups, capabilities,
+/// environment, and no_new_privileges — the identity exec probes observe.
+/// On timeout the process (group) is killed and `timed_out` is set.
+pub(crate) async fn tenant_exec(
+    container_id: String,
+    pod_dir: PathBuf,
+    bundle_dir: PathBuf,
+    cmd: Vec<String>,
+    timeout: Option<std::time::Duration>,
+) -> std::result::Result<ExecResult, String> {
+    let process = read_bundle_process(&bundle_dir)?;
+
+    let (stdout_pump, stdout_fd) =
+        LogSink::stdio_pipe().map_err(|e| e.to_string())?;
+    let (stderr_pump, stderr_fd) =
+        LogSink::stdio_pipe().map_err(|e| e.to_string())?;
+
+    // The tenant build forks and then blocks on the exec process reaching
+    // its execve, so it must run off the async runtime.
+    let (pid, guard) = tokio::task::spawn_blocking(move || {
+        pid_registry::register_spawn(
+            || {
+                ContainerBuilder::new(container_id, SyscallType::default())
+                    .with_stdout(stdout_fd)
+                    .with_stderr(stderr_fd)
+                    .with_root_path(pod_dir)?
+                    .as_tenant()
+                    .with_detach(true)
+                    .with_container_args(cmd)
+                    .with_user(Some(process.uid))
+                    .with_group(Some(process.gid))
+                    .with_additional_gids(process.additional_gids)
+                    .with_env(process.env)
+                    .with_cwd(Some(process.cwd))
+                    .with_no_new_privs(process.no_new_privileges)
+                    .build()
+            },
+            |pid: &Pid| Some(*pid),
+        )
+    })
+    .await
+    .map_err(|e| format!("exec spawn task failed: {e}"))?
+    .map_err(|e| format!("failed to exec in container: {e}"))?;
+    let Some(guard) = guard else {
+        return Err("exec process has no pid".to_string());
+    };
+
+    let mut stdout_task = tokio::spawn(read_stream(stdout_pump));
+    let mut stderr_task = tokio::spawn(read_stream(stderr_pump));
+    let mut wait_task = tokio::task::spawn_blocking(move || {
+        let status = loop {
+            match waitpid(pid, None) {
+                Ok(status) => break Ok(status),
+                Err(Errno::EINTR) => continue,
+                Err(e) => break Err(format!("waiting for exec process: {e}")),
+            }
+        };
+        drop(guard);
+        status
+    });
+
+    let join_error = |e: tokio::task::JoinError| format!("exec wait: {e}");
+    let (status, timed_out) = match timeout {
+        Some(timeout) => {
+            match tokio::time::timeout(timeout, &mut wait_task).await {
+                Ok(joined) => (joined.map_err(join_error)??, false),
+                Err(_) => {
+                    // Kill the whole exec process group (the tenant init
+                    // is a session leader) so grandchildren die too, then
+                    // reap.
+                    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+                    let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+                    (wait_task.await.map_err(join_error)??, true)
+                }
+            }
+        }
+        None => (wait_task.await.map_err(join_error)??, false),
+    };
+    let exit_code = match status {
+        WaitStatus::Exited(_, code) => code,
+        WaitStatus::Signaled(_, signal, _) => 128 + signal as i32,
+        _ => 255,
+    };
+
+    // The pipes hit EOF when the last process holding them exits; guard
+    // with a timeout against strays that inherited the fds and live on.
+    let collect = std::time::Duration::from_secs(5);
+    let stdout = tokio::time::timeout(collect, &mut stdout_task)
+        .await
+        .ok()
+        .and_then(|joined| joined.ok())
+        .unwrap_or_default();
+    let stderr = tokio::time::timeout(collect, &mut stderr_task)
+        .await
+        .ok()
+        .and_then(|joined| joined.ok())
+        .unwrap_or_default();
+    stdout_task.abort();
+    stderr_task.abort();
+
+    Ok(ExecResult { exit_code, stdout, stderr, timed_out })
+}
+
+/// Read one exec stdio stream to EOF.
+async fn read_stream(
+    mut receiver: tokio::net::unix::pipe::Receiver,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut collected = Vec::new();
+    let _ = receiver.read_to_end(&mut collected).await;
+    collected
+}
+
+/// Read whatever the container stdio pipes hold after a failed create,
+/// giving the dying init process a moment to flush. The libcontainer init
+/// logs the underlying errno through the inherited tracing subscriber,
+/// whose output lands on the redirected container stdio.
+async fn capture_stdio(
+    stdout: &mut tokio::net::unix::pipe::Receiver,
+    stderr: &mut tokio::net::unix::pipe::Receiver,
+) -> String {
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let mut captured = Vec::new();
+    for receiver in [stdout, stderr] {
+        let mut buffer = [0u8; 4096];
+        while captured.len() < 8192 {
+            match receiver.try_read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => captured.extend_from_slice(&buffer[..n]),
+            }
+        }
+    }
+    String::from_utf8_lossy(&captured)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(2048)
+        .collect()
+}
+
+/// Remount `paths` read-only — top mount only (`MS_REMOUNT|MS_BIND|
+/// MS_RDONLY`) — inside the mount namespace of `pid`, a created (paused)
+/// container init process. Runs in a forked child: setns(2) with a mount
+/// namespace is per-process and forbidden for threads sharing fs state,
+/// which every tokio worker does.
+fn remount_readonly_nonrecursive(
+    pid: i32,
+    paths: &[String],
+) -> std::result::Result<(), String> {
+    let ns = std::fs::File::open(format!("/proc/{pid}/ns/mnt"))
+        .map_err(|e| format!("opening mount namespace of pid {pid}: {e}"))?;
+    let dests: Vec<std::ffi::CString> = paths
+        .iter()
+        .map(|path| std::ffi::CString::new(path.as_str()))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| format!("invalid mount path: {e}"))?;
+
+    let (child, guard) = pid_registry::register_spawn(
+        || match unsafe { nix::unistd::fork() } {
+            Ok(nix::unistd::ForkResult::Child) => {
+                // Forked from a multithreaded process: only async-signal-
+                // safe calls from here (setns, mount, _exit).
+                let mut ok = nix::sched::setns(
+                    &ns,
+                    nix::sched::CloneFlags::CLONE_NEWNS,
+                )
+                .is_ok();
+                for dest in &dests {
+                    ok = ok
+                        && unsafe {
+                            libc::mount(
+                                std::ptr::null(),
+                                dest.as_ptr(),
+                                std::ptr::null(),
+                                libc::MS_REMOUNT
+                                    | libc::MS_BIND
+                                    | libc::MS_RDONLY,
+                                std::ptr::null(),
+                            ) == 0
+                        };
+                }
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) }
+            }
+            Ok(nix::unistd::ForkResult::Parent { child }) => Ok(child),
+            Err(e) => Err(format!("fork for read-only remount: {e}")),
+        },
+        |child: &Pid| Some(*child),
+    )?;
+    let status = loop {
+        match waitpid(child, None) {
+            Ok(status) => break status,
+            Err(Errno::EINTR) => continue,
+            Err(e) => {
+                drop(guard);
+                return Err(format!("waiting for remount helper: {e}"));
+            }
+        }
+    };
+    drop(guard);
+    match status {
+        WaitStatus::Exited(_, 0) => Ok(()),
+        other => Err(format!(
+            "read-only remount inside the container mount namespace \
+             failed: {other:?}"
+        )),
+    }
+}
+
+/// True if the cgroup at `cgroup_dir` recorded at least one OOM kill.
+fn oom_killed(cgroup_dir: &str) -> bool {
+    if cgroup_dir.is_empty() {
+        return false;
+    }
+    let Ok(contents) =
+        std::fs::read_to_string(Path::new(cgroup_dir).join("memory.events"))
+    else {
+        return false;
+    };
+    contents.lines().any(|line| {
+        line.split_once(' ').is_some_and(|(key, value)| {
+            (key == "oom_kill" || key == "oom_group_kill")
+                && value.trim().parse::<u64>().is_ok_and(|count| count > 0)
+        })
+    })
+}
+
+/// The cgroup v2 directory of a process, resolved from
+/// `/proc/<pid>/cgroup` (the `0::/<path>` line on a cgroup v2 host).
+pub(crate) fn cgroup_dir_of_pid(pid: i32) -> Option<PathBuf> {
+    let contents =
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = contents.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/')))
+}
+
+/// Resolve a user name against the image rootfs's `/etc/passwd`, returning
+/// its uid and primary gid.
+fn resolve_passwd_user(rootfs: &Path, username: &str) -> Option<(u32, u32)> {
+    let passwd = std::fs::read_to_string(rootfs.join("etc/passwd")).ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        if name != username {
+            return None;
+        }
+        let _password = fields.next()?;
+        let uid = fields.next()?.parse().ok()?;
+        let gid = fields.next()?.parse().ok()?;
+        Some((uid, gid))
+    })
 }
 
 /// CRI/docker command semantics: `command` overrides the image
@@ -977,17 +1382,40 @@ fn cri_mount_to_oci(
             "mount requires host_path and container_path: {mount:?}"
         )));
     }
+    let propagation =
+        MountPropagation::try_from(mount.propagation).unwrap_or_default();
+    if mount.recursive_read_only {
+        // The CRI contract for recursive readonly mounts: they must be
+        // readonly and private, anything else is a rejected config.
+        if !mount.readonly {
+            return Err(OciSpecError::Other(format!(
+                "recursive readonly mount requires readonly: {mount:?}"
+            )));
+        }
+        if propagation != MountPropagation::PropagationPrivate {
+            return Err(OciSpecError::Other(format!(
+                "recursive readonly mount requires private propagation: \
+                 {mount:?}"
+            )));
+        }
+    }
     let mut options = vec!["rbind".to_string()];
     options.push(
-        match MountPropagation::try_from(mount.propagation).unwrap_or_default()
-        {
+        match propagation {
             MountPropagation::PropagationHostToContainer => "rslave",
             MountPropagation::PropagationBidirectional => "rshared",
             MountPropagation::PropagationPrivate => "rprivate",
         }
         .to_string(),
     );
-    options.push(if mount.readonly { "ro" } else { "rw" }.to_string());
+    // A plain readonly mount is readonly on the top mount only; youki
+    // applies rbind+ro recursively, so it is mounted rw here and remounted
+    // after create (see `remount_readonly_nonrecursive`). rbind+ro is
+    // exactly the recursive readonly semantics.
+    options.push(
+        if mount.readonly && mount.recursive_read_only { "ro" } else { "rw" }
+            .to_string(),
+    );
     MountBuilder::default()
         .destination(&mount.container_path)
         .typ("bind")
@@ -1046,11 +1474,17 @@ fn tenant_resources(
         config.linux.as_ref().and_then(|linux| linux.resources.as_ref())
     {
         if resources.memory_limit_in_bytes > 0 {
-            builder = builder.memory(
-                LinuxMemoryBuilder::default()
-                    .limit(resources.memory_limit_in_bytes)
-                    .build()?,
-            );
+            let mut memory = LinuxMemoryBuilder::default()
+                .limit(resources.memory_limit_in_bytes);
+            // CRI swap semantics are memory+swap (cgroup v1 style);
+            // libcgroups converts to the cgroup v2 swap-only value.
+            if resources.memory_swap_limit_in_bytes
+                >= resources.memory_limit_in_bytes
+            {
+                memory =
+                    memory.swap(resources.memory_swap_limit_in_bytes);
+            }
+            builder = builder.memory(memory.build()?);
         }
         let mut cpu = LinuxCpuBuilder::default();
         let mut has_cpu = false;
@@ -1139,6 +1573,33 @@ mod tests {
             env: vec!["PATH=/image/bin".to_string(), "FOO=image".to_string()],
             working_dir: "/image-wd".to_string(),
         }
+    }
+
+    fn image_record() -> ImageRecord {
+        ImageRecord {
+            id: "sha256:test".to_string(),
+            repo_tags: vec!["busybox:1".to_string()],
+            repo_digests: vec![],
+            size: 0,
+            uid: None,
+            username: String::new(),
+            blobs: vec![],
+            layers: vec![],
+        }
+    }
+
+    fn build_spec(
+        sandbox: &SandboxContext<'_>,
+        config: &ContainerConfig,
+    ) -> std::result::Result<Spec, OciSpecError> {
+        build_tenant_spec(
+            sandbox,
+            config,
+            &image_exec_config(),
+            &image_record(),
+            Path::new("/nonexistent-rootfs"),
+        )
+        .map(|built| built.spec)
     }
 
     fn container_config() -> ContainerConfig {
@@ -1268,13 +1729,8 @@ mod tests {
             init_pid: 4242,
             sandbox_config: &sandbox_config,
         };
-        let spec = build_tenant_spec(
-            &sandbox,
-            &container_config(),
-            &image_exec_config(),
-            None,
-        )
-        .expect("tenant spec");
+        let spec =
+            build_spec(&sandbox, &container_config()).expect("tenant spec");
 
         let namespaces = spec
             .linux()
@@ -1322,9 +1778,7 @@ mod tests {
             ..Default::default()
         });
 
-        let spec =
-            build_tenant_spec(&sandbox, &config, &image_exec_config(), None)
-                .expect("tenant spec");
+        let spec = build_spec(&sandbox, &config).expect("tenant spec");
 
         let process = spec.process().as_ref().expect("process");
         assert_eq!(process.user().uid(), 1000);
@@ -1349,14 +1803,13 @@ mod tests {
             }),
             ..Default::default()
         });
-        assert!(
-            build_tenant_spec(&sandbox, &config, &image_exec_config(), None)
-                .is_err()
-        );
+        assert!(build_spec(&sandbox, &config).is_err());
     }
 
     #[test]
     fn cri_mount_maps_to_bind_mount() {
+        // A plain readonly mount is mounted rw and remounted read-only
+        // (top mount only) after create: rbind+ro would be recursive.
         let mount = cri_mount_to_oci(&proto::cri::Mount {
             container_path: "/data".to_string(),
             host_path: "/host/data".to_string(),
@@ -1367,9 +1820,169 @@ mod tests {
         assert_eq!(mount.destination(), Path::new("/data"));
         assert_eq!(mount.source().as_deref(), Some(Path::new("/host/data")));
         let options = mount.options().as_ref().expect("options");
-        assert!(options.contains(&"ro".to_string()));
+        assert!(options.contains(&"rw".to_string()));
         assert!(options.contains(&"rbind".to_string()));
 
+        // Recursive readonly maps directly to rbind+ro.
+        let rro = cri_mount_to_oci(&proto::cri::Mount {
+            container_path: "/data".to_string(),
+            host_path: "/host/data".to_string(),
+            readonly: true,
+            recursive_read_only: true,
+            ..Default::default()
+        })
+        .expect("rro mount");
+        assert!(
+            rro.options().as_ref().expect("options").contains(&"ro".into())
+        );
+
+        // Recursive readonly requires readonly and private propagation.
+        assert!(
+            cri_mount_to_oci(&proto::cri::Mount {
+                container_path: "/data".to_string(),
+                host_path: "/host/data".to_string(),
+                readonly: false,
+                recursive_read_only: true,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            cri_mount_to_oci(&proto::cri::Mount {
+                container_path: "/data".to_string(),
+                host_path: "/host/data".to_string(),
+                readonly: true,
+                recursive_read_only: true,
+                propagation: proto::cri::MountPropagation::
+                    PropagationBidirectional as i32,
+                ..Default::default()
+            })
+            .is_err()
+        );
+
         assert!(cri_mount_to_oci(&proto::cri::Mount::default()).is_err());
+    }
+
+    #[test]
+    fn build_tenant_spec_collects_nonrecursive_readonly_mounts() {
+        let sandbox_config = sandbox_config();
+        let sandbox = SandboxContext {
+            sandbox_id: "sandbox-1",
+            init_pid: 4242,
+            sandbox_config: &sandbox_config,
+        };
+        let mut config = container_config();
+        config.mounts = vec![
+            proto::cri::Mount {
+                container_path: "/ro".to_string(),
+                host_path: "/host/ro".to_string(),
+                readonly: true,
+                ..Default::default()
+            },
+            proto::cri::Mount {
+                container_path: "/rro".to_string(),
+                host_path: "/host/rro".to_string(),
+                readonly: true,
+                recursive_read_only: true,
+                ..Default::default()
+            },
+            proto::cri::Mount {
+                container_path: "/rw".to_string(),
+                host_path: "/host/rw".to_string(),
+                ..Default::default()
+            },
+        ];
+        let built = build_tenant_spec(
+            &sandbox,
+            &config,
+            &image_exec_config(),
+            &image_record(),
+            Path::new("/nonexistent-rootfs"),
+        )
+        .expect("tenant spec");
+        assert_eq!(built.nonrecursive_ro, vec!["/ro".to_string()]);
+    }
+
+    #[test]
+    fn resolve_passwd_user_reads_rootfs_passwd() {
+        let rootfs = std::env::temp_dir()
+            .join(format!("aurae-passwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(rootfs.join("etc")).expect("etc dir");
+        std::fs::write(
+            rootfs.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\n\
+             nobody:x:65534:65534:nobody:/:/sbin/nologin\n",
+        )
+        .expect("write passwd");
+
+        assert_eq!(
+            resolve_passwd_user(&rootfs, "nobody"),
+            Some((65534, 65534))
+        );
+        assert_eq!(resolve_passwd_user(&rootfs, "root"), Some((0, 0)));
+        assert_eq!(resolve_passwd_user(&rootfs, "missing"), None);
+
+        std::fs::remove_dir_all(&rootfs).expect("cleanup");
+    }
+
+    #[test]
+    fn build_tenant_spec_resolves_run_as_username() {
+        let rootfs = std::env::temp_dir()
+            .join(format!("aurae-username-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(rootfs.join("etc")).expect("etc dir");
+        std::fs::write(
+            rootfs.join("etc/passwd"),
+            "nobody:x:65534:65534:nobody:/:/sbin/nologin\n",
+        )
+        .expect("write passwd");
+
+        let sandbox_config = sandbox_config();
+        let sandbox = SandboxContext {
+            sandbox_id: "sandbox-1",
+            init_pid: 4242,
+            sandbox_config: &sandbox_config,
+        };
+        let mut config = container_config();
+        config.linux = Some(LinuxContainerConfig {
+            security_context: Some(LinuxContainerSecurityContext {
+                run_as_username: "nobody".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let built = build_tenant_spec(
+            &sandbox,
+            &config,
+            &image_exec_config(),
+            &image_record(),
+            &rootfs,
+        )
+        .expect("tenant spec");
+        let process = built.spec.process().as_ref().expect("process");
+        assert_eq!(process.user().uid(), 65534);
+        assert_eq!(process.user().gid(), 65534);
+
+        // An unresolvable name must error per the CRI contract.
+        config
+            .linux
+            .as_mut()
+            .expect("linux")
+            .security_context
+            .as_mut()
+            .expect("security context")
+            .run_as_username = "missing".to_string();
+        assert!(
+            build_tenant_spec(
+                &sandbox,
+                &config,
+                &image_exec_config(),
+                &image_record(),
+                &rootfs,
+            )
+            .is_err()
+        );
+
+        std::fs::remove_dir_all(&rootfs).expect("cleanup");
     }
 }
