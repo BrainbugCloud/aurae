@@ -68,13 +68,29 @@ cleanup() {
     if [ -n "${AURAED_PID}" ] && kill -0 "${AURAED_PID}" 2>/dev/null; then
         echo "Stopping auraed (pid ${AURAED_PID})"
         kill "${AURAED_PID}" 2>/dev/null || true
+        # Give auraed a moment to unwind its cgroups/mounts, then force-kill
+        # so a hung daemon can never wedge the run (and, under kubectl exec,
+        # never keep the exec stream open past this point).
+        for _ in $(seq 1 25); do
+            kill -0 "${AURAED_PID}" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -9 "${AURAED_PID}" 2>/dev/null || true
         wait "${AURAED_PID}" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
 
 echo "Starting auraed with CRI socket ${CRI_SOCKET}"
-"${AURAED_BIN}" --cri-socket "${CRI_SOCKET}" &
+# Redirect auraed's stdout/stderr to a log file and detach it from the
+# script's inherited FDs. Otherwise auraed (a long-lived daemon) keeps the
+# parent's stdout/stderr open — and when this script is invoked via
+# `kubectl exec` (no TTY), the exec stream never sees EOF, so the caller
+# (hack/cri-conformance-cluster.sh's `| tee`) hangs forever *after* critest
+# has already finished. auraed's own logs are still captured in AURAED_LOG.
+AURAED_LOG="${REPORT_DIR:-.}/auraed.log"
+mkdir -p "$(dirname "${AURAED_LOG}")"
+"${AURAED_BIN}" --cri-socket "${CRI_SOCKET}" >"${AURAED_LOG}" 2>&1 </dev/null &
 AURAED_PID=$!
 
 # Wait for the CRI socket to accept connections
