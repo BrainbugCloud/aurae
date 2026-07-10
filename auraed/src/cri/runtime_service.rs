@@ -555,11 +555,13 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         let graceful = r.timeout > 0;
         {
             let mut sandboxes = self.sandboxes.lock().await;
-            let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+            // Idempotent per the CRI contract: stopping an unknown or
+            // already-stopped container must succeed; a created-but-never-
+            // started container is killed outright.
+            let Ok(tenant) = sandboxes.get_tenant_mut(&r.container_id) else {
+                return Ok(Response::new(StopContainerResponse {}));
+            };
             tenant.refresh();
-            // Idempotent per the CRI contract for already-stopped
-            // containers; a created-but-never-started container is killed
-            // outright.
             if tenant.cri_state() == ContainerState::ContainerExited {
                 return Ok(Response::new(StopContainerResponse {}));
             }
