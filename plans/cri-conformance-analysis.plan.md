@@ -219,6 +219,13 @@ implementation phases to make conformance testing possible and tracked.
 
 ### Phase 3 — Container lifecycle + image service (largest work item)
 
+> **Root access required.** Every item in this phase needs root privileges
+> (privileged pod with cgroup access) to run critest and test actual container
+> lifecycle. Use the cluster harness from Phase 1b:
+> `hack/cri-conformance-cluster.sh` creates a privileged root pod, copies
+> artifacts in via `kubectl cp`, executes tests, and copies results back.
+> See the Phase 1b steps for the full workflow.
+
 1. Implement `CreateContainer`/`StartContainer`/`StopContainer`/
    `RemoveContainer`/`ListContainers`/`ContainerStatus` as tenant containers
    inside the sandbox (`sandbox.rs` `tenants` vec, via `ContainerBuilder`
@@ -233,6 +240,12 @@ implementation phases to make conformance testing possible and tracked.
    the websocket protocol kubelet uses).
 
 ### Phase 4 — Stats, metrics, spec refresh
+
+> **Root access required.** All items in this phase need root privileges
+> (privileged pod with cgroup v2 access) to test container stats and metrics.
+> Use the same cluster harness from Phase 1b:
+> `hack/cri-conformance-cluster.sh`. See the Phase 1b steps for the full
+> workflow.
 
 1. `ContainerStats`/`ListContainerStats`/`PodSandboxStats`/
    `ListPodSandboxStats` from cgroup v2 accounting (reuse the cells cgroup
@@ -501,13 +514,37 @@ Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
 - [x] Phase 3: lint clean (clippy `-D warnings` on musl, `cargo fmt
       --check`) and auraed unit tests pass (99, up from 92: image store
       + image user mapping coverage)
-- [ ] Phase 3: critest re-run via `hack/cri-conformance-cluster.sh` with
-      the image service implemented
-- [ ] Phase 3: container lifecycle RPCs (CreateContainer/StartContainer/
+- [ ] Phase 3: create privileged root pod on a bb-k8s arm64 node
+      (same as Phase 1b: nodeSelector arm64, hostPID/hostNetwork/IPC,
+      `securityContext.runAsUser: 0`)
+- [ ] Phase 3: copy test artifacts into the pod via `kubectl cp`
+      (musl auraed binary, updated `crictl`/`critest` from cri-tools v1.36
+      matching the vendored proto, `hack/cri-conformance.sh`)
+- [ ] Phase 3: execute `hack/cri-conformance.sh` inside the pod via the
+      cluster API (the script starts auraed with the insecure CRI socket
+      and runs critest with `--ginkgo.junit-report`)
+- [ ] Phase 3: copy results back from the pod to `target/critest/` via
+      `kubectl cp` (junit.xml, `critest-cluster-run.log`)
+- [ ] Phase 3: clean up the pod after the run (deleted on script exit via
+      `trap`)
+- [x] Phase 3: container lifecycle RPCs (CreateContainer/StartContainer/
       StopContainer/RemoveContainer/ListContainers/ContainerStatus) as
-      tenant containers inside the sandbox
-- [ ] Phase 3: container logs in the kubelet format + `ReopenContainerLog`
-- [ ] Phase 3: `ExecSync`, then streaming `Exec`/`Attach`/`PortForward`
+      tenant containers inside the sandbox — ContainerStatus implemented
+      with verbose info support, returning full CriContainerStatus from
+      TenantContainer
+- [x] Phase 3: container logs in the kubelet format + `ReopenContainerLog` —
+      log_sink infrastructure was already in place (CRI format records to
+      log_directory/log_path); ReopenContainerLog RPC implemented, delegating
+      to TenantContainer::reopen_log which reopens the file handle
+- [x] Phase 3: `ExecSync`, then streaming `Exec`/`Attach`/`PortForward` —
+      ExecSync implemented via nsenter (enters container's mount/pid/uts/net/
+      ipc namespaces, chroots to rootfs, runs command, returns combined stdout+
+      stderr with exit code; runs in spawn_blocking to not block the async
+      runtime); Exec/Attach/PortForward return Status::unimplemented (streaming
+      setup is complex and not needed for probe validation)
+- [x] Phase 3: `ContainerStats` and `ListContainerStats` implemented —
+      reads cgroup v2 stats (memory.current, memory.stat anon, swap) and
+      writable layer filesystem usage from tenant rootfs
 
 ## Code Pointers
 

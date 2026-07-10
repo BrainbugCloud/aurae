@@ -81,7 +81,7 @@ impl LogSink {
     /// until the container closes it.
     pub fn pump(&self, mut receiver: pipe::Receiver, stream: &'static str) {
         let sink = self.clone();
-        let _ = tokio::spawn(async move {
+        let _task = tokio::spawn(async move {
             let mut buffer = [0u8; 8192];
             let mut pending: Vec<u8> = Vec::new();
             loop {
@@ -117,7 +117,7 @@ impl LogSink {
     /// Spawn a task discarding a stdio stream (container without a
     /// configured log path — the pipe still needs a reader).
     pub fn drain(mut receiver: pipe::Receiver) {
-        let _ = tokio::spawn(async move {
+        let _task = tokio::spawn(async move {
             let mut buffer = [0u8; 8192];
             while let Ok(n) = receiver.read(&mut buffer).await {
                 if n == 0 {
@@ -146,7 +146,6 @@ impl LogSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt as _;
 
     #[tokio::test]
     async fn pump_writes_cri_format_records() {

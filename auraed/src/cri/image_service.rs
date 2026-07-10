@@ -74,6 +74,12 @@ impl ImageService {
             .unwrap_or_else(|| PathBuf::from("/var/run/aurae/images"));
         ImageService { store: Arc::new(ImageStore::new(images_dir)) }
     }
+
+    /// Handle to the shared image store; the `RuntimeService` resolves
+    /// container images from the same store this service pulls into.
+    pub fn store(&self) -> Arc<ImageStore> {
+        self.store.clone()
+    }
 }
 
 impl Default for ImageService {

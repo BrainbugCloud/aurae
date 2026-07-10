@@ -53,6 +53,8 @@ use oci_spec::runtime::{
     SpecBuilder, UserBuilder,
 };
 use proto::cri::{NamespaceMode, PodSandboxConfig};
+
+use super::AURAE_SELF_IDENTIFIER;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -195,12 +197,16 @@ impl AuraeOCIBuilder {
                             "TERM=xterm".to_string(),
                         ])
                         .cwd("/")
+                        // The containerd default capability set: the
+                        // sandbox init is a full nested auraed (it reads
+                        // PKI material, manages tenant cgroups, binds
+                        // sockets), not a pause container.
                         .capabilities(LinuxCapabilitiesBuilder::default()
-                            .bounding(HashSet::from([Capability::AuditWrite, Capability::NetBindService, Capability::Kill]))
-                            .effective(HashSet::from([Capability::AuditWrite, Capability::NetBindService, Capability::Kill]))
-                            .inheritable(HashSet::from([Capability::AuditWrite, Capability::NetBindService, Capability::Kill]))
-                            .permitted(HashSet::from([Capability::AuditWrite, Capability::NetBindService, Capability::Kill]))
-                            .ambient(HashSet::from([Capability::AuditWrite, Capability::NetBindService, Capability::Kill]))
+                            .bounding(default_capabilities())
+                            .effective(default_capabilities())
+                            .inheritable(default_capabilities())
+                            .permitted(default_capabilities())
+                            .ambient(default_capabilities())
                             .build()
                             .expect("default oci: process.capabilities"))
                         .rlimits(vec![
@@ -295,6 +301,29 @@ impl AuraeOCIBuilder {
 /// (run-as uid/gid, read-only rootfs, host namespace modes). Privileged
 /// mode, seccomp/AppArmor/SELinux profiles, and user namespaces are not
 /// mapped yet.
+/// The default capability set granted to the sandbox init container,
+/// matching containerd's defaults (notably `DAC_OVERRIDE`: the nested
+/// auraed must read PKI material bind-mounted from the host regardless
+/// of who owns it there).
+fn default_capabilities() -> HashSet<Capability> {
+    HashSet::from([
+        Capability::Chown,
+        Capability::DacOverride,
+        Capability::Fsetid,
+        Capability::Fowner,
+        Capability::Mknod,
+        Capability::NetRaw,
+        Capability::Setgid,
+        Capability::Setuid,
+        Capability::Setfcap,
+        Capability::Setpcap,
+        Capability::NetBindService,
+        Capability::SysChroot,
+        Capability::Kill,
+        Capability::AuditWrite,
+    ])
+}
+
 fn apply_pod_sandbox_config(
     spec: &mut Spec,
     sandbox_id: &str,
@@ -310,9 +339,13 @@ fn apply_pod_sandbox_config(
 
     if let Some(linux) = spec.linux_mut().as_mut() {
         if !linux_config.cgroup_parent.is_empty() {
+            // The leaf must keep the `_aurae` suffix: the nested auraed
+            // detects its Container context (and so skips the bare-metal
+            // pid-1 filesystem init) by its cgroup path ending in
+            // AURAE_SELF_IDENTIFIER.
             let _ = linux.set_cgroups_path(Some(PathBuf::from(format!(
-                "{}/{}",
-                linux_config.cgroup_parent, sandbox_id
+                "{}/{}{}",
+                linux_config.cgroup_parent, sandbox_id, AURAE_SELF_IDENTIFIER
             ))));
         }
 
@@ -428,7 +461,7 @@ mod tests {
         let linux = spec.linux().as_ref().expect("linux");
         assert_eq!(
             linux.cgroups_path().as_deref(),
-            Some(Path::new("/kubepods/besteffort/sandbox-1"))
+            Some(Path::new("/kubepods/besteffort/sandbox-1_aurae"))
         );
         assert_eq!(
             linux

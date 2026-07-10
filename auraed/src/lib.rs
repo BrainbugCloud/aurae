@@ -217,11 +217,24 @@ pub async fn run(
                         runtime.server_crt.display()
                     )
                 })?;
-            let server_key = tokio::fs::read(&runtime.server_key).await?;
+            let server_key = tokio::fs::read(&runtime.server_key)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to load TLS server key: '{}'",
+                        runtime.server_key.display()
+                    )
+                })?;
             let server_identity = Identity::from_pem(server_crt, server_key);
             info!("Register Server SSL Identity");
 
-            let ca_crt = tokio::fs::read(&runtime.ca_crt).await?;
+            let ca_crt =
+                tokio::fs::read(&runtime.ca_crt).await.with_context(|| {
+                    format!(
+                        "Failed to load TLS CA certificate: '{}'",
+                        runtime.ca_crt.display()
+                    )
+                })?;
             let ca_crt_pem = Certificate::from_pem(ca_crt);
 
             let tls = ServerTlsConfig::new()
@@ -288,17 +301,17 @@ pub async fn run(
         // let pod_service = PodService::new(self.runtime_dir.clone());
         // let pod_service_server = PodServiceServer::new(pod_service.clone());
         // health_reporter.set_serving::<PodServiceServer<PodService>>().await;
-        let runtime_service = RuntimeService::new();
+        let image_service = ImageService::new();
+        let image_service_server =
+            ImageServiceServer::new(image_service.clone());
+        health_reporter.set_serving::<ImageServiceServer<ImageService>>().await;
+
+        let runtime_service = RuntimeService::new(image_service.store());
         let runtime_service_server =
             RuntimeServiceServer::new(runtime_service.clone());
         health_reporter
             .set_serving::<RuntimeServiceServer<RuntimeService>>()
             .await;
-
-        let image_service = ImageService::new();
-        let image_service_server =
-            ImageServiceServer::new(image_service.clone());
-        health_reporter.set_serving::<ImageServiceServer<ImageService>>().await;
 
         let vm_service = VmService::new();
         let vm_service_server = VmServiceServer::new(vm_service.clone());

@@ -146,8 +146,10 @@ kexec mkdir -p /etc/aurae/pki /usr/local/bin
 gzip -c "${AURAED_BIN}" | kexec_in sh -c 'gunzip > /usr/local/bin/auraed && chmod +x /usr/local/bin/auraed'
 kexec_in sh -c 'cat > /root/cri-conformance.sh && chmod +x /root/cri-conformance.sh' \
     < "${REPO_ROOT}/hack/cri-conformance.sh"
+# --no-same-owner: the sandbox init container reads the PKI as root
+# without the host uids that own these files in the repo checkout.
 tar -cz -C "${REPO_ROOT}/pki" ca.crt _signed.server.crt server.key \
-    | kexec_in tar -xz -C /etc/aurae/pki
+    | kexec_in tar -xz --no-same-owner -C /etc/aurae/pki
 for tool in critest crictl; do
     kexec_in tar -xz -C /usr/local/bin < "${CRI_TOOLS_CACHE}/${tool}.tar.gz"
 done

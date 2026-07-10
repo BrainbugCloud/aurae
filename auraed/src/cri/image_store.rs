@@ -420,7 +420,6 @@ pub struct ImageExecConfig {
     pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub working_dir: String,
-    pub user: String,
 }
 
 fn parse_exec_config(config_data: &[u8]) -> Result<ImageExecConfig, String> {
@@ -441,19 +440,15 @@ fn parse_exec_config(config_data: &[u8]) -> Result<ImageExecConfig, String> {
         env: Option<Vec<String>>,
         #[serde(rename = "WorkingDir")]
         working_dir: Option<String>,
-        #[serde(rename = "User")]
-        user: Option<String>,
     }
-    let configuration: ImageConfiguration =
-        serde_json::from_slice(config_data)
-            .map_err(|e| format!("parsing image config: {e}"))?;
+    let configuration: ImageConfiguration = serde_json::from_slice(config_data)
+        .map_err(|e| format!("parsing image config: {e}"))?;
     let raw = configuration.config.unwrap_or_default();
     Ok(ImageExecConfig {
         entrypoint: raw.entrypoint.unwrap_or_default(),
         cmd: raw.cmd.unwrap_or_default(),
         env: raw.env.unwrap_or_default(),
         working_dir: raw.working_dir.unwrap_or_default(),
-        user: raw.user.unwrap_or_default(),
     })
 }
 

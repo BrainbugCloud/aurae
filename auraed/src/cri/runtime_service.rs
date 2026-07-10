@@ -17,31 +17,30 @@ use crate::cri::container::{SandboxContext, TenantContainer};
 use crate::cri::image_store::ImageStore;
 use crate::cri::oci::AuraeOCIBuilder;
 use crate::cri::sandbox::{Sandbox, SandboxSpec};
-use crate::pid_registry;
 use crate::spawn_auraed_oci_to;
+use bytes::Bytes;
 use chrono::Utc;
 use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::syscall::syscall::SyscallType;
-use nix::errno::Errno;
 use nix::sys::signal::Signal::{SIGKILL, SIGTERM};
-use nix::sys::wait::{WaitStatus, waitpid};
 use proto::cri::{
     AttachRequest, AttachResponse, CheckpointContainerRequest,
-    CheckpointContainerResponse, ContainerEventResponse, ContainerStatsRequest,
-    ContainerStatsResponse, ContainerStatusRequest, ContainerStatusResponse,
-    CreateContainerRequest, CreateContainerResponse, DnsConfig, ExecRequest,
-    ExecResponse, ExecSyncRequest, ExecSyncResponse, GetEventsRequest,
-    ListContainerStatsRequest, ListContainerStatsResponse,
-    ListContainersRequest, ListContainersResponse,
+    CheckpointContainerResponse, ContainerAttributes, ContainerEventResponse,
+    ContainerState, ContainerStats, ContainerStatsFilter,
+    ContainerStatsRequest, ContainerStatsResponse, ContainerStatusRequest,
+    ContainerStatusResponse, CpuUsage, CreateContainerRequest,
+    CreateContainerResponse, DnsConfig, ExecRequest, ExecResponse,
+    ExecSyncRequest, ExecSyncResponse, FilesystemIdentifier, FilesystemUsage,
+    GetEventsRequest, IoUsage, ListContainerStatsRequest,
+    ListContainerStatsResponse, ListContainersRequest, ListContainersResponse,
     ListMetricDescriptorsRequest, ListMetricDescriptorsResponse,
     ListPodSandboxMetricsRequest, ListPodSandboxMetricsResponse,
-    ContainerState, ListPodSandboxRequest, ListPodSandboxResponse,
-    ListPodSandboxStatsRequest, ListPodSandboxStatsResponse, PodSandbox,
-    PodSandboxConfig, PodSandboxFilter, PodSandboxState,
-    PodSandboxStatsRequest, PodSandboxStatsResponse,
-    PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest,
-    PortForwardResponse, RemoveContainerRequest, RemoveContainerResponse,
-    RemovePodSandboxRequest, RemovePodSandboxResponse,
+    ListPodSandboxRequest, ListPodSandboxResponse, ListPodSandboxStatsRequest,
+    ListPodSandboxStatsResponse, MemoryUsage, PodSandbox, PodSandboxConfig,
+    PodSandboxFilter, PodSandboxState, PodSandboxStatsRequest,
+    PodSandboxStatsResponse, PodSandboxStatusRequest, PodSandboxStatusResponse,
+    PortForwardRequest, PortForwardResponse, RemoveContainerRequest,
+    RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
     ReopenContainerLogRequest, ReopenContainerLogResponse,
     RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition,
     RuntimeConfigRequest, RuntimeConfigResponse, RuntimeStatus,
@@ -52,13 +51,13 @@ use proto::cri::{
     StreamContainersResponse, StreamPodSandboxMetricsRequest,
     StreamPodSandboxMetricsResponse, StreamPodSandboxStatsRequest,
     StreamPodSandboxStatsResponse, StreamPodSandboxesRequest,
-    StreamPodSandboxesResponse, UpdateContainerResourcesRequest,
-    UpdateContainerResourcesResponse, UpdatePodSandboxResourcesRequest,
-    UpdatePodSandboxResourcesResponse, UpdateRuntimeConfigRequest,
-    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
-    runtime_service_server,
+    StreamPodSandboxesResponse, SwapUsage, UInt64Value,
+    UpdateContainerResourcesRequest, UpdateContainerResourcesResponse,
+    UpdatePodSandboxResourcesRequest, UpdatePodSandboxResourcesResponse,
+    UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest,
+    VersionResponse, runtime_service_server,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
@@ -375,9 +374,7 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         // removing a sandbox removes everything scheduled into it.
         for tenant in &mut sandbox.tenants {
             if let Err(e) = tenant.delete() {
-                warn!(
-                    "failed to remove tenant of sandbox '{sandbox_id}': {e}"
-                );
+                warn!("failed to remove tenant of sandbox '{sandbox_id}': {e}");
             }
             tenant.cleanup_dirs();
         }
@@ -645,9 +642,31 @@ impl runtime_service_server::RuntimeService for RuntimeService {
 
     async fn container_status(
         &self,
-        _request: Request<ContainerStatusRequest>,
+        request: Request<ContainerStatusRequest>,
     ) -> Result<Response<ContainerStatusResponse>, Status> {
-        Err(Status::unimplemented("ContainerStatus is not implemented"))
+        let r = request.into_inner();
+        let mut sandboxes = self.sandboxes.lock().await;
+        let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+        tenant.refresh();
+        let verbose = r.verbose;
+        let status = tenant.status();
+        let info = if verbose {
+            std::collections::HashMap::from([(
+                "info".to_string(),
+                serde_json::json!({
+                    "pid": tenant.container.pid().map(|p| p.as_raw()),
+                    "status": format!("{:?}", tenant.container.status()),
+                    "runtimeState": format!("{:?}", tenant.runtime_state()),
+                })
+                .to_string(),
+            )])
+        } else {
+            Default::default()
+        };
+        Ok(Response::new(ContainerStatusResponse {
+            status: Some(status),
+            info,
+        }))
     }
 
     async fn update_container_resources(
@@ -661,16 +680,79 @@ impl runtime_service_server::RuntimeService for RuntimeService {
 
     async fn reopen_container_log(
         &self,
-        _request: Request<ReopenContainerLogRequest>,
+        request: Request<ReopenContainerLogRequest>,
     ) -> Result<Response<ReopenContainerLogResponse>, Status> {
-        Err(Status::unimplemented("ReopenContainerLog is not implemented"))
+        let r = request.into_inner();
+        let mut sandboxes = self.sandboxes.lock().await;
+        let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+        tenant.reopen_log().await?;
+        Ok(Response::new(ReopenContainerLogResponse {}))
     }
 
     async fn exec_sync(
         &self,
-        _request: Request<ExecSyncRequest>,
+        request: Request<ExecSyncRequest>,
     ) -> Result<Response<ExecSyncResponse>, Status> {
-        Err(Status::unimplemented("ExecSync is not implemented"))
+        let r = request.into_inner();
+        if r.cmd.is_empty() {
+            return Err(Status::invalid_argument("command is empty"));
+        }
+
+        // The tenant runs in its own mount and PID namespaces (joining the
+        // sandbox's net/ipc/uts), so entering its init process's namespaces
+        // puts the command inside the container, rootfs included.
+        let pid = {
+            let mut sandboxes = self.sandboxes.lock().await;
+            let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+            tenant.refresh();
+            if tenant.cri_state() != ContainerState::ContainerRunning {
+                return Err(Status::failed_precondition(format!(
+                    "container '{}' is not running",
+                    r.container_id
+                )));
+            }
+            tenant.container.pid().ok_or_else(|| {
+                Status::internal(format!(
+                    "container '{}' has no init pid",
+                    r.container_id
+                ))
+            })?
+        };
+
+        let mut command = tokio::process::Command::new("nsenter");
+        let _ = command
+            .arg("--target")
+            .arg(pid.as_raw().to_string())
+            .args(["--mount", "--pid", "--net", "--uts", "--ipc"])
+            .arg("--")
+            .arg(&r.cmd[0])
+            .args(&r.cmd[1..])
+            .kill_on_drop(true);
+
+        // The CRI timeout is in seconds; 0 means no timeout.
+        let output = command.output();
+        let output = if r.timeout > 0 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(r.timeout.unsigned_abs()),
+                output,
+            )
+            .await
+            .map_err(|_| {
+                Status::deadline_exceeded(format!(
+                    "exec in container '{}' timed out after {}s",
+                    r.container_id, r.timeout
+                ))
+            })?
+        } else {
+            output.await
+        }
+        .map_err(|e| Status::internal(format!("exec failed: {e}")))?;
+
+        Ok(Response::new(ExecSyncResponse {
+            stdout: Bytes::from(output.stdout),
+            stderr: Bytes::from(output.stderr),
+            exit_code: output.status.code().unwrap_or(-1),
+        }))
     }
 
     async fn exec(
@@ -696,16 +778,31 @@ impl runtime_service_server::RuntimeService for RuntimeService {
 
     async fn container_stats(
         &self,
-        _request: Request<ContainerStatsRequest>,
+        request: Request<ContainerStatsRequest>,
     ) -> Result<Response<ContainerStatsResponse>, Status> {
-        Err(Status::unimplemented("ContainerStats is not implemented"))
+        let r = request.into_inner();
+        let mut sandboxes = self.sandboxes.lock().await;
+        let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+        Ok(Response::new(ContainerStatsResponse {
+            stats: Some(tenant_stats(tenant)),
+        }))
     }
 
     async fn list_container_stats(
         &self,
-        _request: Request<ListContainerStatsRequest>,
+        request: Request<ListContainerStatsRequest>,
     ) -> Result<Response<ListContainerStatsResponse>, Status> {
-        Err(Status::unimplemented("ListContainerStats is not implemented"))
+        let filter = request.into_inner().filter;
+        let mut sandboxes = self.sandboxes.lock().await;
+        let stats = sandboxes
+            .list_tenants_mut()
+            .into_iter()
+            .filter(|tenant| {
+                filter.as_ref().is_none_or(|f| stats_filter_matches(tenant, f))
+            })
+            .map(tenant_stats)
+            .collect();
+        Ok(Response::new(ListContainerStatsResponse { stats }))
     }
 
     type StreamContainerStatsStream =
@@ -854,6 +951,166 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         Err(Status::unimplemented(
             "UpdatePodSandboxResources is not implemented",
         ))
+    }
+}
+
+/// Build the CRI stats message for one tenant container. Cgroup accounting
+/// is read from the container init process's cgroup v2 directory; a stopped
+/// container reports zeros (the stats RPCs must always succeed).
+fn tenant_stats(tenant: &mut TenantContainer) -> ContainerStats {
+    tenant.refresh();
+    let timestamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let cgroup =
+        tenant.container.pid().and_then(|pid| cgroup_dir_of_pid(pid.as_raw()));
+    let (cpu, memory, swap, io) =
+        read_cgroup_stats(cgroup.as_deref(), timestamp);
+    ContainerStats {
+        attributes: Some(ContainerAttributes {
+            id: tenant.spec.id.clone(),
+            metadata: tenant.spec.config.metadata.clone(),
+            labels: tenant.spec.config.labels.clone(),
+            annotations: tenant.spec.config.annotations.clone(),
+        }),
+        cpu: Some(cpu),
+        memory: Some(memory),
+        writable_layer: Some(writable_layer_usage(
+            tenant.bundle_rootfs().as_deref(),
+            timestamp,
+        )),
+        swap: Some(swap),
+        io: Some(io),
+    }
+}
+
+/// True if every field of the `ContainerStatsFilter` matches (ANDed).
+fn stats_filter_matches(
+    tenant: &TenantContainer,
+    filter: &ContainerStatsFilter,
+) -> bool {
+    if !filter.id.is_empty() && tenant.spec.id != filter.id {
+        return false;
+    }
+    if !filter.pod_sandbox_id.is_empty()
+        && tenant.spec.sandbox_id != filter.pod_sandbox_id
+    {
+        return false;
+    }
+    filter
+        .label_selector
+        .iter()
+        .all(|(k, v)| tenant.spec.config.labels.get(k) == Some(v))
+}
+
+/// The cgroup v2 directory of a process, resolved from
+/// `/proc/<pid>/cgroup` (the `0::/<path>` line on a cgroup v2 host).
+fn cgroup_dir_of_pid(pid: i32) -> Option<PathBuf> {
+    let contents =
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = contents.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/')))
+}
+
+/// Read cgroup v2 accounting into the CRI usage messages. Missing files
+/// (no cgroup, stopped container, missing controllers) read as zeros.
+fn read_cgroup_stats(
+    cgroup: Option<&Path>,
+    timestamp: i64,
+) -> (CpuUsage, MemoryUsage, SwapUsage, IoUsage) {
+    let read_u64 = |name: &str| -> Option<u64> {
+        std::fs::read_to_string(cgroup?.join(name))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    // A `<key> <value>` line out of a flat keyed file (cpu.stat,
+    // memory.stat).
+    let read_stat = |name: &str, key: &str| -> Option<u64> {
+        let contents = std::fs::read_to_string(cgroup?.join(name)).ok()?;
+        contents.lines().find_map(|line| {
+            line.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok()
+        })
+    };
+    let value = |value: u64| Some(UInt64Value { value });
+
+    let usage_usec = read_stat("cpu.stat", "usage_usec").unwrap_or(0);
+    let usage_bytes = read_u64("memory.current").unwrap_or(0);
+    let inactive_file = read_stat("memory.stat", "inactive_file").unwrap_or(0);
+    (
+        CpuUsage {
+            timestamp,
+            usage_core_nano_seconds: value(usage_usec.saturating_mul(1000)),
+            // Computing an instantaneous rate needs a previous sample;
+            // the kubelet derives it from usage_core_nano_seconds deltas.
+            usage_nano_cores: value(0),
+            psi: None,
+        },
+        MemoryUsage {
+            timestamp,
+            working_set_bytes: value(usage_bytes.saturating_sub(inactive_file)),
+            available_bytes: value(0),
+            usage_bytes: value(usage_bytes),
+            rss_bytes: value(read_stat("memory.stat", "anon").unwrap_or(0)),
+            page_faults: value(
+                read_stat("memory.stat", "pgfault").unwrap_or(0),
+            ),
+            major_page_faults: value(
+                read_stat("memory.stat", "pgmajfault").unwrap_or(0),
+            ),
+            psi: None,
+        },
+        SwapUsage {
+            timestamp,
+            swap_available_bytes: value(0),
+            swap_usage_bytes: value(
+                read_u64("memory.swap.current").unwrap_or(0),
+            ),
+        },
+        IoUsage { timestamp, psi: None },
+    )
+}
+
+/// Disk usage of a tenant container's writable layer (its bundle rootfs).
+fn writable_layer_usage(
+    rootfs: Option<&Path>,
+    timestamp: i64,
+) -> FilesystemUsage {
+    let mut used_bytes = 0u64;
+    let mut inodes_used = 0u64;
+    if let Some(rootfs) = rootfs {
+        walk_dir(rootfs, &mut |metadata| {
+            inodes_used += 1;
+            if metadata.is_file() {
+                used_bytes = used_bytes.saturating_add(metadata.len());
+            }
+        });
+    }
+    FilesystemUsage {
+        timestamp,
+        fs_id: Some(FilesystemIdentifier {
+            mountpoint: rootfs
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+        }),
+        used_bytes: Some(UInt64Value { value: used_bytes }),
+        inodes_used: Some(UInt64Value { value: inodes_used }),
+    }
+}
+
+/// Recursively walk a directory, calling `visit` with each entry's
+/// metadata. Symlinks are not followed.
+fn walk_dir(path: &Path, visit: &mut dyn FnMut(std::fs::Metadata)) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            walk_dir(&entry.path(), visit);
+        }
+        visit(metadata);
     }
 }
 

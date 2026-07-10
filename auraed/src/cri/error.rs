@@ -40,9 +40,7 @@ pub enum RuntimeServiceError {
     ContainerNotFound { container_id: String },
     #[error("invalid container config: {reason}")]
     InvalidContainerConfig { reason: String },
-    #[error(
-        "container '{container_id}' failed during {operation}: {error}"
-    )]
+    #[error("container '{container_id}' failed during {operation}: {error}")]
     ContainerError {
         container_id: String,
         operation: &'static str,

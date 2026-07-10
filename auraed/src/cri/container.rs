@@ -43,8 +43,8 @@ use oci_spec::runtime::{
     ProcessBuilder, RootBuilder, Spec, SpecBuilder, UserBuilder,
 };
 use proto::cri::{
-    ContainerConfig, ContainerState, ContainerStatus as CriContainerStatus,
-    Container as CriContainer, MountPropagation, NamespaceMode,
+    Container as CriContainer, ContainerConfig, ContainerState,
+    ContainerStatus as CriContainerStatus, MountPropagation, NamespaceMode,
     PodSandboxConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -195,11 +195,12 @@ impl TenantContainer {
         images: &ImageStore,
     ) -> Result<TenantContainer> {
         let container_id = uuid::Uuid::new_v4().simple().to_string();
-        let create_error = |error: String| RuntimeServiceError::ContainerError {
-            container_id: container_id.clone(),
-            operation: "create",
-            error,
-        };
+        let create_error =
+            |error: String| RuntimeServiceError::ContainerError {
+                container_id: container_id.clone(),
+                operation: "create",
+                error,
+            };
         let runtime = crate::AURAED_RUNTIME.get().ok_or_else(|| {
             create_error("auraed runtime not initialized".to_string())
         })?;
@@ -270,7 +271,9 @@ impl TenantContainer {
                 sandbox_id: sandbox.sandbox_id.to_string(),
                 config,
                 image_id: image.id.clone(),
-                created_at: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                created_at: Utc::now()
+                    .timestamp_nanos_opt()
+                    .unwrap_or_default(),
             },
             container,
             state: Arc::new(Mutex::new(TenantRuntimeState::default())),
@@ -297,13 +300,14 @@ impl TenantContainer {
     /// daemon restart the container process is no longer our child, so
     /// exit codes of containers that die later are reported as Unknown.
     pub fn recover(pod_dir: &Path, record_file: &Path) -> Result<Self> {
-        let recover_error = |error: String| RuntimeServiceError::ContainerError {
-            container_id: record_file.display().to_string(),
-            operation: "recover",
-            error,
-        };
-        let contents =
-            std::fs::read(record_file).map_err(|e| recover_error(e.to_string()))?;
+        let recover_error =
+            |error: String| RuntimeServiceError::ContainerError {
+                container_id: record_file.display().to_string(),
+                operation: "recover",
+                error,
+            };
+        let contents = std::fs::read(record_file)
+            .map_err(|e| recover_error(e.to_string()))?;
         let record: TenantRecord = serde_json::from_slice(&contents)
             .map_err(|e| recover_error(e.to_string()))?;
         let mut container = Container::load(pod_dir.join(&record.spec.id))
@@ -488,11 +492,12 @@ impl TenantContainer {
 
     /// Persist the container record into the sandbox's pod directory.
     pub fn save(&self, pod_dir: &Path) -> Result<()> {
-        let persist_error = |error: String| RuntimeServiceError::ContainerError {
-            container_id: self.spec.id.clone(),
-            operation: "persist",
-            error,
-        };
+        let persist_error =
+            |error: String| RuntimeServiceError::ContainerError {
+                container_id: self.spec.id.clone(),
+                operation: "persist",
+                error,
+            };
         let record = TenantRecord {
             spec: self.spec.clone(),
             state: self.runtime_state(),
@@ -505,6 +510,18 @@ impl TenantContainer {
             .map_err(|e| persist_error(e.to_string()))?;
         std::fs::write(&path, contents)
             .map_err(|e| persist_error(e.to_string()))
+    }
+
+    /// The container's writable layer: the rootfs inside its OCI bundle.
+    pub fn bundle_rootfs(&self) -> Option<PathBuf> {
+        crate::AURAED_RUNTIME.get().map(|runtime| {
+            tenant_bundle_dir(
+                &runtime.bundles_dir(),
+                &self.spec.sandbox_id,
+                &self.spec.id,
+            )
+            .join("rootfs")
+        })
     }
 
     /// Remove the container's on-disk footprint: record file and bundle.
@@ -558,7 +575,7 @@ fn spawn_exit_waiter(
     spec: TenantSpec,
     record_file: PathBuf,
 ) {
-    let _ = tokio::task::spawn_blocking(move || {
+    let _task = tokio::task::spawn_blocking(move || {
         let status = loop {
             match waitpid(pid, None) {
                 Ok(status) => break status,
@@ -668,9 +685,8 @@ fn build_tenant_spec(
                     "run_as_group requires run_as_user".to_string(),
                 ));
             }
-            let uid = image_uid
-                .and_then(|uid| u32::try_from(uid).ok())
-                .unwrap_or(0);
+            let uid =
+                image_uid.and_then(|uid| u32::try_from(uid).ok()).unwrap_or(0);
             (uid, uid)
         }
     };
@@ -717,8 +733,7 @@ fn build_tenant_spec(
         .no_new_privileges(no_new_privs)
         .build()?;
 
-    let readonly_rootfs =
-        security_context.is_some_and(|sc| sc.readonly_rootfs);
+    let readonly_rootfs = security_context.is_some_and(|sc| sc.readonly_rootfs);
 
     let mut mounts = default_tenant_mounts(privileged);
     for mount in &config.mounts {
@@ -741,9 +756,8 @@ fn build_tenant_spec(
         .map(|linux| linux.cgroup_parent.as_str())
         .unwrap_or_default();
 
-    let mut linux_builder = LinuxBuilder::default()
-        .resources(resources)
-        .namespaces(namespaces);
+    let mut linux_builder =
+        LinuxBuilder::default().resources(resources).namespaces(namespaces);
     if !cgroup_parent.is_empty() {
         // A sibling of the sandbox's cgroup leaf under the kubelet's
         // parent: nesting under the sandbox leaf would violate the cgroup
@@ -766,8 +780,9 @@ fn build_tenant_spec(
             .map(|sc| sc.readonly_paths.clone())
             .filter(|paths| !paths.is_empty())
             .unwrap_or_else(default_readonly_paths);
-        linux_builder =
-            linux_builder.masked_paths(masked_paths).readonly_paths(readonly_paths);
+        linux_builder = linux_builder
+            .masked_paths(masked_paths)
+            .readonly_paths(readonly_paths);
     }
 
     SpecBuilder::default()
@@ -810,13 +825,17 @@ fn resolve_args(
 
 /// Image env first, kubelet env second (overriding by key), and a default
 /// PATH when neither provides one.
-fn resolve_env(config: &ContainerConfig, image: &ImageExecConfig) -> Vec<String> {
+fn resolve_env(
+    config: &ContainerConfig,
+    image: &ImageExecConfig,
+) -> Vec<String> {
     let mut merged: Vec<(String, String)> = Vec::new();
-    let mut upsert = |key: &str, value: &str| {
-        match merged.iter_mut().find(|(k, _)| k == key) {
-            Some((_, existing)) => *existing = value.to_string(),
-            None => merged.push((key.to_string(), value.to_string())),
-        }
+    let mut upsert = |key: &str, value: &str| match merged
+        .iter_mut()
+        .find(|(k, _)| k == key)
+    {
+        Some((_, existing)) => *existing = value.to_string(),
+        None => merged.push((key.to_string(), value.to_string())),
     };
     for entry in &image.env {
         if let Some((key, value)) = entry.split_once('=') {
@@ -824,13 +843,15 @@ fn resolve_env(config: &ContainerConfig, image: &ImageExecConfig) -> Vec<String>
         }
     }
     for entry in &config.envs {
-        upsert(&entry.key, &entry.value);
+        // v1.36 made env values `bytes`; the OCI spec wants strings.
+        upsert(&entry.key, &String::from_utf8_lossy(&entry.value));
     }
     if !merged.iter().any(|(k, _)| k == "PATH") {
-        upsert(
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        );
+        merged.push((
+            "PATH".to_string(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                .to_string(),
+        ));
     }
     merged.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
@@ -851,9 +872,9 @@ fn resolve_capabilities(
         return Ok(set);
     };
     let parse = |name: &str| {
-        let normalized =
-            name.strip_prefix("CAP_").unwrap_or(name).to_uppercase();
-        Capability::from_str(&normalized).map_err(|_| {
+        let normalized = name.to_uppercase();
+        let normalized = normalized.strip_prefix("CAP_").unwrap_or(&normalized);
+        Capability::from_str(normalized).map_err(|_| {
             OciSpecError::Other(format!("unknown capability '{name}'"))
         })
     };
@@ -894,20 +915,12 @@ fn default_masked_paths() -> Vec<String> {
 }
 
 fn default_readonly_paths() -> Vec<String> {
-    [
-        "/proc/bus",
-        "/proc/fs",
-        "/proc/irq",
-        "/proc/sys",
-        "/proc/sysrq-trigger",
-    ]
-    .map(String::from)
-    .to_vec()
+    ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
+        .map(String::from)
+        .to_vec()
 }
 
-fn default_tenant_mounts(
-    privileged: bool,
-) -> Vec<OciMount> {
+fn default_tenant_mounts(privileged: bool) -> Vec<OciMount> {
     let sysfs_options = if privileged {
         vec!["nosuid", "noexec", "nodev", "rw"]
     } else {
@@ -949,9 +962,7 @@ fn default_tenant_mounts(
             .destination(destination)
             .typ(typ)
             .source(source)
-            .options(
-                options.into_iter().map(String::from).collect::<Vec<_>>(),
-            )
+            .options(options.into_iter().map(String::from).collect::<Vec<_>>())
             .build()
             .expect("static tenant mount")
     })
@@ -1066,36 +1077,9 @@ fn tenant_resources(
     builder.build()
 }
 
-/// Wait (with polling, off the sandbox lock) until the runtime state
-/// records an exit, up to `timeout`. Returns whether the exit was seen.
-pub async fn await_exit(
-    state: Arc<Mutex<TenantRuntimeState>>,
-    timeout: std::time::Duration,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if state.lock().unwrap_or_else(|e| e.into_inner()).finished_at != 0 {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
 impl TenantContainer {
-    /// Handle to the shared exit state, for waiting without holding the
-    /// sandbox cache lock.
-    pub fn state_handle(&self) -> Arc<Mutex<TenantRuntimeState>> {
-        self.state.clone()
-    }
-
     /// True if every field of the `ContainerFilter` matches (ANDed).
-    pub fn matches_filter(
-        &self,
-        filter: &proto::cri::ContainerFilter,
-    ) -> bool {
+    pub fn matches_filter(&self, filter: &proto::cri::ContainerFilter) -> bool {
         if !filter.id.is_empty() && self.spec.id != filter.id {
             return false;
         }
@@ -1154,7 +1138,6 @@ mod tests {
             cmd: vec!["default-arg".to_string()],
             env: vec!["PATH=/image/bin".to_string(), "FOO=image".to_string()],
             working_dir: "/image-wd".to_string(),
-            user: String::new(),
         }
     }
 
@@ -1213,8 +1196,8 @@ mod tests {
         let image = image_exec_config();
         let mut config = container_config();
         config.envs = vec![
-            KeyValue { key: "FOO".to_string(), value: "kubelet".to_string() },
-            KeyValue { key: "BAR".to_string(), value: "new".to_string() },
+            KeyValue { key: "FOO".to_string(), value: "kubelet".into() },
+            KeyValue { key: "BAR".to_string(), value: "new".into() },
         ];
         let env = resolve_env(&config, &image);
         assert!(env.contains(&"PATH=/image/bin".to_string()));
@@ -1225,16 +1208,14 @@ mod tests {
 
     #[test]
     fn resolve_env_provides_default_path() {
-        let env =
-            resolve_env(&container_config(), &ImageExecConfig::default());
+        let env = resolve_env(&container_config(), &ImageExecConfig::default());
         assert!(env.iter().any(|e| e.starts_with("PATH=")));
     }
 
     #[test]
     fn resolve_capabilities_handles_add_drop_and_all() {
         // Default set unchanged without a capability config.
-        let defaults =
-            resolve_capabilities(None, false).expect("capabilities");
+        let defaults = resolve_capabilities(None, false).expect("capabilities");
         assert!(defaults.contains(&Capability::Chown));
         assert!(!defaults.contains(&Capability::NetAdmin));
 
@@ -1306,10 +1287,7 @@ mod tests {
             .iter()
             .find(|ns| ns.typ() == LinuxNamespaceType::Network)
             .expect("network namespace");
-        assert_eq!(
-            net.path().as_deref(),
-            Some(Path::new("/proc/4242/ns/net"))
-        );
+        assert_eq!(net.path().as_deref(), Some(Path::new("/proc/4242/ns/net")));
         // Default PID mode (CONTAINER): a fresh, pathless PID namespace.
         let pid = namespaces
             .iter()
@@ -1344,13 +1322,9 @@ mod tests {
             ..Default::default()
         });
 
-        let spec = build_tenant_spec(
-            &sandbox,
-            &config,
-            &image_exec_config(),
-            None,
-        )
-        .expect("tenant spec");
+        let spec =
+            build_tenant_spec(&sandbox, &config, &image_exec_config(), None)
+                .expect("tenant spec");
 
         let process = spec.process().as_ref().expect("process");
         assert_eq!(process.user().uid(), 1000);
@@ -1376,13 +1350,8 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            build_tenant_spec(
-                &sandbox,
-                &config,
-                &image_exec_config(),
-                None
-            )
-            .is_err()
+            build_tenant_spec(&sandbox, &config, &image_exec_config(), None)
+                .is_err()
         );
     }
 
