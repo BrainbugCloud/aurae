@@ -40,10 +40,10 @@ Reports: `target/critest/junit_01.xml` + `target/critest/critest-cluster-run.log
 
 3. **Mount propagation**: The previous commit (`372d648`) added mount propagation handling but 4 specs still fail. Check `auraed/src/cri/runtime_service.rs` CreateContainer or `tenant_container.rs` to see how `Mount.propagation` from the ContainerConfig is (not) mapped to OCI mount options (`rshared`, `rslave`, `rprivate`).
 
-4. **Run conformance after implementing**: After each logical fix (security context, then streaming exec, then mount propagation), run `hack/cri-conformance-cluster.sh` to validate progress. Use `GINKGO_FOCUS` to target specific suites during dev:
-   - Security context: `GINKGO_FOCUS="Security Context"`
-   - Streaming: `GINKGO_FOCUS="Streaming"`  
-   - Mount: `GINKGO_FOCUS="Mount Propagation"`
+4. **Run conformance after implementing**: After each logical fix (security context, then streaming exec, then mount propagation), run `hack/build-and-critest-loop.sh` to validate progress. This script handles building with the correct environment variables (`LIBCLANG_PATH`, `protoc` on PATH) and runs the cluster conformance harness. Use `GINKGO_FOCUS` to target specific suites during dev:
+   - Security context: `GINKGO_FOCUS="Security Context" ./hack/build-and-critest-loop.sh`
+   - Streaming: `GINKGO_FOCUS="Streaming" ./hack/build-and-critest-loop.sh`
+   - Mount: `GINKGO_FOCUS="Mount Propagation" ./hack/build-and-critest-loop.sh`
 
 ## Acceptance Criteria
 - [ ] Security Context: all 5 security context specs pass (Privileged, ALL capabilities, seccomp localhost, seccomp default, seccomp + privileged hostname)
