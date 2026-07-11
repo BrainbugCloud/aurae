@@ -288,14 +288,18 @@ impl TenantContainer {
                 // The libcontainer init process reports failures through
                 // its (our) tracing subscriber, whose output lands on the
                 // container's redirected stdio — the only place the real
-                // errno survives. Capture it into the error.
+                // errno survives. Capture it into the error. youki's
+                // `Display` collapses to a generic "failed syscall", so the
+                // error's source chain (which carries the syscall name and
+                // errno) is appended too.
                 let captured =
                     capture_stdio(&mut stdout_pump, &mut stderr_pump).await;
-                return Err(create_error(if captured.is_empty() {
-                    e.to_string()
-                } else {
-                    format!("{e}: {captured}")
-                }));
+                let mut message = format_error_chain(&e);
+                if !captured.is_empty() {
+                    message.push_str(": ");
+                    message.push_str(&captured);
+                }
+                return Err(create_error(message));
             }
         };
 
@@ -746,6 +750,25 @@ struct TenantOciSpec {
     nonrecursive_ro: Vec<String>,
 }
 
+/// Render an error together with its full `source()` chain. youki's
+/// `LibcontainerError` `Display` collapses low-level failures to a generic
+/// "failed syscall"; the wrapped source carries the actual syscall name and
+/// errno, which is what makes a container-create failure diagnosable.
+fn format_error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        // Skip redundant links that just repeat the parent's Display.
+        if !message.ends_with(&cause_text) {
+            message.push_str(": ");
+            message.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 /// Build the OCI runtime spec for a tenant container: the kubelet's
 /// `ContainerConfig` layered over the image's execution defaults, joining
 /// the sandbox init container's network/IPC/UTS namespaces.
@@ -843,8 +866,20 @@ fn build_tenant_spec(
     let capability_set: std::collections::HashSet<Capability> =
         capabilities.into_iter().collect();
 
-    let no_new_privs =
-        security_context.map(|sc| sc.no_new_privs).unwrap_or(false);
+    // Resolve the container's seccomp profile up front: it drives
+    // `no_new_privileges` below. Loading a seccomp filter with the
+    // `seccomp(2)` syscall requires either CAP_SYS_ADMIN or the caller's
+    // `no_new_privs` bit set. youki applies the filter after dropping to
+    // the container's (unprivileged) capability set, so without
+    // `no_new_privs` the load fails with EACCES ("failed to load seccomp
+    // context"). Force the bit on whenever a profile is present, matching
+    // what the kernel demands of an unprivileged seccomp user.
+    let seccomp =
+        super::seccomp::resolve_seccomp(security_context, privileged)
+            .map_err(OciSpecError::Other)?;
+
+    let no_new_privs = seccomp.is_some()
+        || security_context.map(|sc| sc.no_new_privs).unwrap_or(false);
 
     let process = ProcessBuilder::default()
         .terminal(false)
@@ -919,10 +954,7 @@ fn build_tenant_spec(
 
     let mut linux_builder =
         LinuxBuilder::default().resources(resources).namespaces(namespaces);
-    if let Some(seccomp) =
-        super::seccomp::resolve_seccomp(security_context, privileged)
-            .map_err(OciSpecError::Other)?
-    {
+    if let Some(seccomp) = seccomp {
         linux_builder = linux_builder.seccomp(seccomp);
     }
     if let Some(propagation) = rootfs_propagation {
