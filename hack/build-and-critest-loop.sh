@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$HOME/.local/libclang/usr/lib/llvm-19/lib}"
+export PATH="${HOME}/.local/bin:${HOME}/.npm-global/bin:${PATH}"
 export TARGET=aarch64-unknown-linux-musl
 export AURAED_BIN="${REPO_ROOT}/target/${TARGET}/debug/auraed"
 export REPORT_DIR="${REPO_ROOT}/target/critest"

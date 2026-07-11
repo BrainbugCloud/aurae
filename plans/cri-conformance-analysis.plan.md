@@ -540,18 +540,18 @@ Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
       chain in `PullError` (image_store.rs `error_chain`) so the next
       network failure is not an opaque "error sending request".
       After the fix: 6 sandboxes → 5/5 pulls succeed in <1.1s.
-- [ ] Phase 3: create privileged root pod on a bb-k8s arm64 node
+- [x] Phase 3: create privileged root pod on a bb-k8s arm64 node
       (same as Phase 1b: nodeSelector arm64, hostPID/hostNetwork/IPC,
       `securityContext.runAsUser: 0`)
-- [ ] Phase 3: copy test artifacts into the pod via `kubectl cp`
+- [x] Phase 3: copy test artifacts into the pod via `kubectl cp`
       (musl auraed binary, updated `crictl`/`critest` from cri-tools v1.36
       matching the vendored proto, `hack/cri-conformance.sh`)
-- [ ] Phase 3: execute `hack/cri-conformance.sh` inside the pod via the
+- [x] Phase 3: execute `hack/cri-conformance.sh` inside the pod via the
       cluster API (the script starts auraed with the insecure CRI socket
       and runs critest with `--ginkgo.junit-report`)
-- [ ] Phase 3: copy results back from the pod to `target/critest/` via
+- [x] Phase 3: copy results back from the pod to `target/critest/` via
       `kubectl cp` (junit.xml, `critest-cluster-run.log`)
-- [ ] Phase 3: clean up the pod after the run (deleted on script exit via
+- [x] Phase 3: clean up the pod after the run (deleted on script exit via
       `trap`)
 - [x] Phase 3: container lifecycle RPCs (CreateContainer/StartContainer/
       StopContainer/RemoveContainer/ListContainers/ContainerStatus) as
