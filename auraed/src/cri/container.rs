@@ -863,8 +863,13 @@ fn build_tenant_spec(
         security_context.and_then(|sc| sc.capabilities.as_ref()),
         privileged,
     )?;
-    let capability_set: std::collections::HashSet<Capability> =
+    let mut capability_set: std::collections::HashSet<Capability> =
         capabilities.into_iter().collect();
+    // Never request a capability auraed does not itself hold: youki would
+    // fail its `capset` with EPERM and the container would never start.
+    if let Some(available) = host_bounding_capabilities() {
+        capability_set.retain(|capability| available.contains(capability));
+    }
 
     // Resolve the container's seccomp profile up front: it drives
     // `no_new_privileges` below. Loading a seccomp filter with the
@@ -1061,7 +1066,14 @@ fn read_bundle_process(
         seccomp: spec
             .linux()
             .as_ref()
-            .and_then(|linux| linux.seccomp().clone()),
+            .and_then(|linux| linux.seccomp().clone())
+            .map(|mut seccomp| {
+                // youki drops `linux.seccomp` for a tenant exec, so we
+                // apply it ourselves before its setup runs — which means
+                // the filter must also permit that setup's `mount` calls.
+                super::seccomp::allow_exec_setup_syscalls(&mut seccomp);
+                seccomp
+            }),
     })
 }
 
@@ -1498,6 +1510,83 @@ fn resolve_capabilities(
     Ok(set)
 }
 
+/// The Linux capability bit number of an OCI capability. Exhaustive over
+/// oci-spec's `Capability`; a future capability added upstream is a
+/// compile error here, forcing this table to be kept current.
+fn capability_bit(capability: Capability) -> u8 {
+    match capability {
+        Capability::Chown => 0,
+        Capability::DacOverride => 1,
+        Capability::DacReadSearch => 2,
+        Capability::Fowner => 3,
+        Capability::Fsetid => 4,
+        Capability::Kill => 5,
+        Capability::Setgid => 6,
+        Capability::Setuid => 7,
+        Capability::Setpcap => 8,
+        Capability::LinuxImmutable => 9,
+        Capability::NetBindService => 10,
+        Capability::NetBroadcast => 11,
+        Capability::NetAdmin => 12,
+        Capability::NetRaw => 13,
+        Capability::IpcLock => 14,
+        Capability::IpcOwner => 15,
+        Capability::SysModule => 16,
+        Capability::SysRawio => 17,
+        Capability::SysChroot => 18,
+        Capability::SysPtrace => 19,
+        Capability::SysPacct => 20,
+        Capability::SysAdmin => 21,
+        Capability::SysBoot => 22,
+        Capability::SysNice => 23,
+        Capability::SysResource => 24,
+        Capability::SysTime => 25,
+        Capability::SysTtyConfig => 26,
+        Capability::Mknod => 27,
+        Capability::Lease => 28,
+        Capability::AuditWrite => 29,
+        Capability::AuditControl => 30,
+        Capability::Setfcap => 31,
+        Capability::MacOverride => 32,
+        Capability::MacAdmin => 33,
+        Capability::Syslog => 34,
+        Capability::WakeAlarm => 35,
+        Capability::BlockSuspend => 36,
+        Capability::AuditRead => 37,
+        Capability::Perfmon => 38,
+        Capability::Bpf => 39,
+        Capability::CheckpointRestore => 40,
+    }
+}
+
+/// The capabilities auraed itself holds, read from its `CapBnd` bounding
+/// mask in `/proc/self/status`. A container can only be granted a
+/// capability the runtime already holds: youki's `capset` sets the
+/// container's effective set (which the kernel requires to be a subset of
+/// the permitted set) to the requested caps, so naming a capability auraed
+/// lacks makes the syscall fail with EPERM and the container never starts.
+/// Hardened "privileged" pods routinely drop caps like CAP_SYS_MODULE and
+/// CAP_SYS_BOOT from the bounding set, so the CRI `ALL`/`privileged` set
+/// must be clamped to what is actually available. `None` means the mask
+/// could not be read, in which case the caller leaves the set unclamped.
+fn host_bounding_capabilities() -> Option<std::collections::HashSet<Capability>>
+{
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapBnd:"))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())?;
+    Some(
+        ALL_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|capability| {
+                mask & (1u64 << capability_bit(*capability)) != 0
+            })
+            .collect(),
+    )
+}
+
 fn default_masked_paths() -> Vec<String> {
     [
         "/proc/acpi",
@@ -1913,6 +2002,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn capability_bit_matches_linux_numbers() {
+        // Endpoints and the two caps hardened privileged pods strip
+        // (CAP_SYS_MODULE=16, CAP_SYS_BOOT=22), whose presence in our
+        // hardcoded ALL set broke privileged container creation.
+        assert_eq!(capability_bit(Capability::Chown), 0);
+        assert_eq!(capability_bit(Capability::SysModule), 16);
+        assert_eq!(capability_bit(Capability::SysBoot), 22);
+        assert_eq!(capability_bit(Capability::CheckpointRestore), 40);
     }
 
     #[test]

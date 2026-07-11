@@ -161,6 +161,33 @@ fn load_localhost_profile(path: &str) -> Result<LinuxSeccomp, String> {
         .map_err(|e| format!("parsing seccomp profile '{path}': {e}"))
 }
 
+/// Syscalls youki's tenant-exec setup performs *before* the workload runs
+/// — it re-applies the container's readonly/masked paths with `mount(2)` —
+/// which the runtime-default profile otherwise denies. The container init
+/// applies its seccomp filter last (after these mounts), so init is
+/// unaffected; but youki drops `linux.seccomp` when adapting the spec for
+/// an exec, so [`super::container::tenant_exec`] applies the filter itself
+/// in an intermediate that runs before youki's tenant machinery. Without
+/// allowing these the exec fails with "failed to mount path as readonly".
+/// They are added only to the exec-path copy of the filter.
+const EXEC_SETUP_SYSCALLS: &[&str] = &["mount", "umount2"];
+
+/// Append an allow rule for youki's tenant-exec setup syscalls to a copy of
+/// the container's profile. A no-op'd allow rule is harmless when the
+/// profile's default action is already allow.
+pub(crate) fn allow_exec_setup_syscalls(seccomp: &mut LinuxSeccomp) {
+    let Ok(rule) = LinuxSyscallBuilder::default()
+        .names(EXEC_SETUP_SYSCALLS.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        .action(LinuxSeccompAction::ScmpActAllow)
+        .build()
+    else {
+        return;
+    };
+    let mut syscalls = seccomp.syscalls().clone().unwrap_or_default();
+    syscalls.push(rule);
+    let _ = seccomp.set_syscalls(Some(syscalls));
+}
+
 /// The runtime default profile: deny with EPERM by default, allow the
 /// standard container workload syscalls.
 pub(crate) fn default_profile() -> Result<LinuxSeccomp, String> {
@@ -351,6 +378,20 @@ mod tests {
             resolve_seccomp(Some(&sc), true).expect("resolve").is_none(),
             "privileged containers must not load any seccomp profile"
         );
+    }
+
+    #[test]
+    fn allow_exec_setup_syscalls_appends_mount_allow_rule() {
+        let mut profile = default_profile().expect("default profile");
+        allow_exec_setup_syscalls(&mut profile);
+        let syscalls = profile.syscalls().as_ref().expect("syscalls");
+        let mount_rule = syscalls
+            .iter()
+            .find(|rule| rule.names().iter().any(|name| name == "mount"))
+            .expect("mount must be allowed for the exec setup");
+        assert_eq!(mount_rule.action(), LinuxSeccompAction::ScmpActAllow);
+        // The container's default deny is untouched.
+        assert_eq!(profile.default_action(), LinuxSeccompAction::ScmpActErrno);
     }
 
     #[test]
