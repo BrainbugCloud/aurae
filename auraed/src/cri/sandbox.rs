@@ -20,10 +20,13 @@ use super::error::{Result, RuntimeServiceError};
 use libcontainer::container::{Container, ContainerStatus};
 use proto::cri::{
     LinuxPodSandboxStatus, Namespace, PodSandbox, PodSandboxConfig,
-    PodSandboxState, PodSandboxStatus,
+    PodSandboxNetworkStatus, PodSandboxState, PodSandboxStatus,
 };
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tokio::task::JoinHandle;
 use tracing::warn;
 
 /// On-disk name of the persisted sandbox spec, stored in the sandbox's pod
@@ -45,6 +48,11 @@ pub struct SandboxSpec {
     pub runtime_handler: String,
     /// Creation timestamp in nanoseconds since the epoch.
     pub created_at: i64,
+    /// The sandbox's address on the node's pod bridge (or the host's
+    /// primary address for host-network sandboxes), reported in
+    /// `PodSandboxStatus.network`.
+    #[serde(default)]
+    pub pod_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,11 +77,30 @@ pub struct Sandbox {
     /// In the case of large enterprise workload management, these specifically
     /// are "your app".
     pub(crate) tenants: Vec<TenantContainer>,
+
+    /// Host-side TCP proxy tasks serving this sandbox's host port
+    /// mappings; aborted when the sandbox stops. Not persisted — proxies
+    /// die with the daemon.
+    pub(crate) port_proxies: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Sandbox {
     pub fn new(spec: SandboxSpec, init: Container) -> Sandbox {
-        Sandbox { spec, init, tenants: vec![] }
+        Sandbox {
+            spec,
+            init,
+            tenants: vec![],
+            port_proxies: Arc::new(Mutex::new(vec![])),
+        }
+    }
+
+    /// Stop serving this sandbox's host port mappings.
+    pub fn abort_port_proxies(&self) {
+        let mut proxies =
+            self.port_proxies.lock().unwrap_or_else(|e| e.into_inner());
+        for proxy in proxies.drain(..) {
+            proxy.abort();
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -117,7 +144,10 @@ impl Sandbox {
             metadata: config.metadata.clone(),
             state: self.state() as i32,
             created_at: self.spec.created_at,
-            network: None,
+            network: self.spec.pod_ip.map(|ip| PodSandboxNetworkStatus {
+                ip: ip.to_string(),
+                additional_ips: vec![],
+            }),
             linux: Some(LinuxPodSandboxStatus {
                 namespaces: Some(Namespace { options: namespace_options }),
             }),
@@ -215,6 +245,7 @@ mod tests {
             },
             runtime_handler: String::new(),
             created_at: 1234567890,
+            pod_ip: Some(Ipv4Addr::new(10, 88, 1, 2)),
         };
 
         let json = serde_json::to_vec(&spec).expect("serialize sandbox spec");

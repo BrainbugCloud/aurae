@@ -30,6 +30,7 @@ use crate::pid_registry;
 use chrono::Utc;
 use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::container::{Container, ContainerStatus};
+use libcontainer::error::LibcontainerError;
 use libcontainer::syscall::syscall::SyscallType;
 use nix::errno::Errno;
 use nix::libc;
@@ -51,6 +52,7 @@ use proto::cri::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -141,6 +143,11 @@ pub struct TenantSpec {
     pub image_id: String,
     /// Creation timestamp in nanoseconds since the epoch.
     pub created_at: i64,
+    /// The sandbox's `log_directory`; `ContainerStatus.log_path` must be
+    /// the full path (`log_directory` joined with the container's
+    /// `log_path`), which the kubelet and critest read directly.
+    #[serde(default)]
+    pub log_directory: String,
 }
 
 /// The mutable lifecycle state of a tenant container, updated by
@@ -180,6 +187,11 @@ pub struct TenantContainer {
     /// CRI-format log writer; `None` when the kubelet configured no log
     /// path or after recovery (the log pump dies with the daemon).
     log: Option<LogSink>,
+    /// False while the stdout/stderr pumps are still draining into the
+    /// log file. The CRI state holds at RUNNING until this flips so a
+    /// kubelet that reads the log the moment it sees EXITED never races
+    /// the final flush (containerd gives the same guarantee).
+    logs_flushed: Arc<AtomicBool>,
 }
 
 /// Everything [`TenantContainer::create`] needs from the surrounding
@@ -298,9 +310,16 @@ impl TenantContainer {
                 .map_err(create_error)?;
         }
 
+        let logs_flushed = Arc::new(AtomicBool::new(log.is_none()));
         if let Some(sink) = &log {
-            sink.pump(stdout_pump, "stdout");
-            sink.pump(stderr_pump, "stderr");
+            let stdout_task = sink.pump(stdout_pump, "stdout");
+            let stderr_task = sink.pump(stderr_pump, "stderr");
+            let flushed = logs_flushed.clone();
+            let _watcher = tokio::spawn(async move {
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                flushed.store(true, Ordering::Release);
+            });
         } else {
             LogSink::drain(stdout_pump);
             LogSink::drain(stderr_pump);
@@ -315,10 +334,12 @@ impl TenantContainer {
                 created_at: Utc::now()
                     .timestamp_nanos_opt()
                     .unwrap_or_default(),
+                log_directory: sandbox.sandbox_config.log_directory.clone(),
             },
             container,
             state: Arc::new(Mutex::new(TenantRuntimeState::default())),
             log,
+            logs_flushed,
         };
         tenant.save(&pod_dir)?;
 
@@ -364,6 +385,7 @@ impl TenantContainer {
             container,
             state: Arc::new(Mutex::new(record.state)),
             log: None,
+            logs_flushed: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -412,6 +434,9 @@ impl TenantContainer {
     /// a current answer.
     pub fn cri_state(&self) -> ContainerState {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A dead init process only becomes EXITED once the log pumps have
+        // drained: readers treat EXITED as "the log is complete".
+        let exited = self.logs_flushed.load(Ordering::Acquire);
         match self.container.status() {
             ContainerStatus::Creating | ContainerStatus::Created => {
                 ContainerState::ContainerCreated
@@ -419,13 +444,19 @@ impl TenantContainer {
             ContainerStatus::Running | ContainerStatus::Paused => {
                 // The init process may already be reaped (exit recorded)
                 // while the libcontainer state file still says running.
-                if state.finished_at != 0 {
+                if state.finished_at != 0 && exited {
                     ContainerState::ContainerExited
                 } else {
                     ContainerState::ContainerRunning
                 }
             }
-            ContainerStatus::Stopped => ContainerState::ContainerExited,
+            ContainerStatus::Stopped => {
+                if exited {
+                    ContainerState::ContainerExited
+                } else {
+                    ContainerState::ContainerRunning
+                }
+            }
         }
     }
 
@@ -490,6 +521,21 @@ impl TenantContainer {
         Ok(())
     }
 
+    /// Full path of the container's log file: the sandbox `log_directory`
+    /// joined with the container's relative `log_path`, per the CRI
+    /// `ContainerStatus.log_path` contract. Empty when no log path was
+    /// configured.
+    fn full_log_path(&self) -> String {
+        let log_path = &self.spec.config.log_path;
+        if log_path.is_empty() {
+            return String::new();
+        }
+        Path::new(&self.spec.log_directory)
+            .join(log_path)
+            .display()
+            .to_string()
+    }
+
     /// The full status message for `ContainerStatus`.
     pub fn status(&self) -> CriContainerStatus {
         let state = self.runtime_state();
@@ -514,7 +560,7 @@ impl TenantContainer {
             labels: self.spec.config.labels.clone(),
             annotations: self.spec.config.annotations.clone(),
             mounts: self.spec.config.mounts.clone(),
-            log_path: self.spec.config.log_path.clone(),
+            log_path: self.full_log_path(),
             resources: None,
             user: None,
             stop_signal: self.spec.config.stop_signal,
@@ -834,6 +880,21 @@ fn build_tenant_spec(
             nonrecursive_ro.push(mount.container_path.clone());
         }
     }
+    // Shared/slave bind mounts only propagate if the rootfs itself is
+    // not private, mirroring containerd's propagation mapping.
+    let rootfs_propagation = if config.mounts.iter().any(|mount| {
+        mount.propagation
+            == MountPropagation::PropagationBidirectional as i32
+    }) {
+        Some("rshared")
+    } else if config.mounts.iter().any(|mount| {
+        mount.propagation
+            == MountPropagation::PropagationHostToContainer as i32
+    }) {
+        Some("rslave")
+    } else {
+        None
+    };
 
     let namespaces = tenant_namespaces(
         sandbox.init_pid,
@@ -853,6 +914,15 @@ fn build_tenant_spec(
 
     let mut linux_builder =
         LinuxBuilder::default().resources(resources).namespaces(namespaces);
+    if let Some(seccomp) =
+        super::seccomp::resolve_seccomp(security_context, privileged)
+            .map_err(OciSpecError::Other)?
+    {
+        linux_builder = linux_builder.seccomp(seccomp);
+    }
+    if let Some(propagation) = rootfs_propagation {
+        linux_builder = linux_builder.rootfs_propagation(propagation);
+    }
     if !cgroup_parent.is_empty() {
         // A sibling of the sandbox's cgroup leaf under the kubelet's
         // parent: nesting under the sandbox leaf would violate the cgroup
@@ -916,6 +986,10 @@ struct BundleProcess {
     env: std::collections::HashMap<String, String>,
     cwd: PathBuf,
     no_new_privileges: bool,
+    /// The container's seccomp profile. youki's tenant builder drops
+    /// `linux.seccomp` when adapting the spec for an exec, so the exec
+    /// path applies it itself (see [`tenant_exec`]).
+    seccomp: Option<oci_spec::runtime::LinuxSeccomp>,
 }
 
 fn read_bundle_process(
@@ -947,7 +1021,96 @@ fn read_bundle_process(
             .collect(),
         cwd: process.cwd().clone(),
         no_new_privileges: process.no_new_privileges().unwrap_or(false),
+        seccomp: spec
+            .linux()
+            .as_ref()
+            .and_then(|linux| linux.seccomp().clone()),
     })
+}
+
+/// Spawn a detached libcontainer tenant process for `cmd` in the target
+/// container. When the container has a seccomp profile, the spawn happens
+/// in an intermediate fork that loads the filter first: seccomp filters
+/// are inherited across fork/execve, so the exec process ends up
+/// confined exactly like the container init (youki's tenant builder
+/// itself drops `linux.seccomp` from the adapted spec). The exec process
+/// reparents to auraed (the child subreaper) once the intermediate exits.
+fn spawn_tenant_process(
+    container_id: String,
+    pod_dir: PathBuf,
+    process: BundleProcess,
+    cmd: Vec<String>,
+    stdout_fd: std::os::fd::OwnedFd,
+    stderr_fd: std::os::fd::OwnedFd,
+) -> std::result::Result<Pid, LibcontainerError> {
+    let build = move || {
+        ContainerBuilder::new(container_id, SyscallType::default())
+            .with_stdout(stdout_fd)
+            .with_stderr(stderr_fd)
+            .with_root_path(pod_dir)?
+            .as_tenant()
+            .with_detach(true)
+            .with_container_args(cmd)
+            .with_user(Some(process.uid))
+            .with_group(Some(process.gid))
+            .with_additional_gids(process.additional_gids.clone())
+            .with_env(process.env.clone())
+            .with_cwd(Some(process.cwd.clone()))
+            .with_no_new_privs(process.no_new_privileges)
+            .build()
+    };
+
+    let Some(seccomp) = process.seccomp.clone() else {
+        return build();
+    };
+
+    // Intermediate fork: load the filter, then spawn the tenant under it.
+    let (read_fd, write_fd) = nix::unistd::pipe()
+        .map_err(|e| LibcontainerError::Other(format!("exec pipe: {e}")))?;
+    match unsafe { nix::unistd::fork() }
+        .map_err(|e| LibcontainerError::Other(format!("exec fork: {e}")))?
+    {
+        nix::unistd::ForkResult::Child => {
+            drop(read_fd);
+            let code = match libcontainer::seccomp::initialize_seccomp(
+                &seccomp,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|_notify_fd| build().map_err(|e| e.to_string()))
+            {
+                Ok(pid) => {
+                    let bytes = pid.as_raw().to_ne_bytes();
+                    if nix::unistd::write(&write_fd, &bytes).is_ok() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    // Best effort: the parent reports a generic failure.
+                    eprintln!("exec intermediate failed: {e}");
+                    1
+                }
+            };
+            std::process::exit(code);
+        }
+        nix::unistd::ForkResult::Parent { child } => {
+            drop(write_fd);
+            let mut bytes = [0u8; 4];
+            let read = {
+                use std::os::fd::AsRawFd;
+                nix::unistd::read(read_fd.as_raw_fd(), &mut bytes)
+            };
+            // Reap the intermediate regardless of the outcome.
+            let _ = waitpid(child, None);
+            match read {
+                Ok(4) => Ok(Pid::from_raw(i32::from_ne_bytes(bytes))),
+                _ => Err(LibcontainerError::Other(
+                    "exec failed in seccomp intermediate".to_string(),
+                )),
+            }
+        }
+    }
 }
 
 /// Run a command to completion inside a running container as a
@@ -974,20 +1137,14 @@ pub(crate) async fn tenant_exec(
     let (pid, guard) = tokio::task::spawn_blocking(move || {
         pid_registry::register_spawn(
             || {
-                ContainerBuilder::new(container_id, SyscallType::default())
-                    .with_stdout(stdout_fd)
-                    .with_stderr(stderr_fd)
-                    .with_root_path(pod_dir)?
-                    .as_tenant()
-                    .with_detach(true)
-                    .with_container_args(cmd)
-                    .with_user(Some(process.uid))
-                    .with_group(Some(process.gid))
-                    .with_additional_gids(process.additional_gids)
-                    .with_env(process.env)
-                    .with_cwd(Some(process.cwd))
-                    .with_no_new_privs(process.no_new_privileges)
-                    .build()
+                spawn_tenant_process(
+                    container_id,
+                    pod_dir,
+                    process,
+                    cmd,
+                    stdout_fd,
+                    stderr_fd,
+                )
             },
             |pid: &Pid| Some(*pid),
         )

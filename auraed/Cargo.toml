@@ -46,6 +46,10 @@ libcgroups = { version = "0.5.7", default-features = false, features = [
 ] }
 libcontainer = { version = "0.5.7", default-features = false, features = [
     "v2",
+    # Seccomp support for CRI containers. Links libseccomp; for musl
+    # builds point LIBSECCOMP_LIB_PATH at a static libseccomp.a built
+    # with the musl toolchain and set LIBSECCOMP_LINK_TYPE=static.
+    "libseccomp",
 ] }
 log = "0.4.21"
 netlink-packet-route = "0.28.0"

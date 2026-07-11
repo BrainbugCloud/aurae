@@ -50,6 +50,10 @@ impl SandboxCache {
         self.cache.values_mut().collect()
     }
 
+    pub fn list(&self) -> Vec<&Sandbox> {
+        self.cache.values().collect()
+    }
+
     pub fn remove(&mut self, sandbox_id: &String) -> Result<()> {
         if self.cache.remove(sandbox_id).is_none() {
             return Err(RuntimeServiceError::SandboxNotFound {

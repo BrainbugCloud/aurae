@@ -78,10 +78,18 @@ impl LogSink {
     }
 
     /// Spawn the task converting one stdio stream into CRI log records
-    /// until the container closes it.
-    pub fn pump(&self, mut receiver: pipe::Receiver, stream: &'static str) {
+    /// until the container closes it. The returned handle completes once
+    /// the stream hit EOF and every record landed in the log file —
+    /// callers gate the container's EXITED state on it so a reader that
+    /// polls status never sees an exited container with a half-written
+    /// log.
+    pub fn pump(
+        &self,
+        mut receiver: pipe::Receiver,
+        stream: &'static str,
+    ) -> tokio::task::JoinHandle<()> {
         let sink = self.clone();
-        let _task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut buffer = [0u8; 8192];
             let mut pending: Vec<u8> = Vec::new();
             loop {
@@ -111,7 +119,7 @@ impl LogSink {
             if !pending.is_empty() {
                 sink.write_record(stream, true, &pending).await;
             }
-        });
+        })
     }
 
     /// Spawn a task discarding a stdio stream (container without a

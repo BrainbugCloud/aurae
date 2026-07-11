@@ -17,6 +17,7 @@ use crate::cri::container::{
     SandboxContext, TenantContainer, cgroup_dir_of_pid,
 };
 use crate::cri::image_store::ImageStore;
+use crate::cri::network;
 use crate::cri::oci::AuraeOCIBuilder;
 use crate::cri::sandbox::{Sandbox, SandboxSpec};
 use crate::spawn_auraed_oci_to;
@@ -38,7 +39,8 @@ use proto::cri::{
     ListMetricDescriptorsRequest, ListMetricDescriptorsResponse,
     ListPodSandboxMetricsRequest, ListPodSandboxMetricsResponse,
     ListPodSandboxRequest, ListPodSandboxResponse, ListPodSandboxStatsRequest,
-    ListPodSandboxStatsResponse, MemoryUsage, PodSandbox, PodSandboxConfig,
+    ListPodSandboxStatsResponse, MemoryUsage, NamespaceMode, PodSandbox,
+    PodSandboxConfig,
     PodSandboxFilter, PodSandboxState, PodSandboxStatsRequest,
     PodSandboxStatsResponse, PodSandboxStatusRequest, PodSandboxStatusResponse,
     PortForwardRequest, PortForwardResponse, RemoveContainerRequest,
@@ -207,12 +209,69 @@ fn create_sandbox(
             config,
             runtime_handler,
             created_at: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            pod_ip: None,
         },
         init_container,
     );
     // Persist for recovery across auraed restarts
     sandbox.save_spec(&pod_path)?;
     Ok(sandbox)
+}
+
+/// Whether the kubelet requested host networking (`NamespaceMode::NODE`)
+/// for this sandbox.
+fn is_host_network(config: &PodSandboxConfig) -> bool {
+    config
+        .linux
+        .as_ref()
+        .and_then(|linux| linux.security_context.as_ref())
+        .and_then(|sc| sc.namespace_options.as_ref())
+        .map(|options| options.network == NamespaceMode::Node as i32)
+        .unwrap_or(false)
+}
+
+/// Attach a freshly created sandbox to the pod network: allocate an
+/// address, wire up the veth pair, and start the host port proxies.
+/// Host-network sandboxes just report the host's primary address.
+async fn setup_pod_network(
+    sandbox: &mut Sandbox,
+    in_use: std::collections::HashSet<std::net::Ipv4Addr>,
+) -> Result<(), RuntimeServiceError> {
+    let sandbox_id = sandbox.id().to_string();
+    let create_error = |error: String| RuntimeServiceError::CreateError {
+        sandbox_id: sandbox_id.clone(),
+        error,
+    };
+
+    if is_host_network(&sandbox.spec.config) {
+        sandbox.spec.pod_ip = network::host_primary_ip().await;
+        return Ok(());
+    }
+
+    let init_pid = sandbox
+        .init
+        .pid()
+        .ok_or_else(|| create_error("sandbox init has no pid".to_string()))?
+        .as_raw();
+    let pod_ip = network::allocate_pod_ip(&sandbox_id, &in_use)
+        .map_err(create_error)?;
+    network::setup_sandbox_network(&sandbox_id, init_pid, pod_ip)
+        .await
+        .map_err(|e| create_error(format!("pod network: {e}")))?;
+    sandbox.spec.pod_ip = Some(pod_ip);
+
+    let proxies = network::spawn_host_port_proxies(
+        &sandbox_id,
+        pod_ip,
+        &sandbox.spec.config.port_mappings,
+    )
+    .await;
+    sandbox
+        .port_proxies
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(proxies);
+    Ok(())
 }
 
 /// Best-effort removal of a sandbox's on-disk directories.
@@ -287,7 +346,7 @@ impl runtime_service_server::RuntimeService for RuntimeService {
         // TODO We made the decision to create a "KernelSpec" *name structure that will be how we distinguish between VMs and Containers
 
         let mut sandboxes = self.sandboxes.lock().await;
-        let sandbox =
+        let mut sandbox =
             match create_sandbox(&sandbox_id, config, r.runtime_handler) {
                 Ok(sandbox) => sandbox,
                 Err(e) => {
@@ -295,6 +354,22 @@ impl runtime_service_server::RuntimeService for RuntimeService {
                     return Err(e.into());
                 }
             };
+
+        let in_use = sandboxes
+            .list()
+            .iter()
+            .filter_map(|sandbox| sandbox.spec.pod_ip)
+            .collect();
+        if let Err(e) = setup_pod_network(&mut sandbox, in_use).await {
+            let _ = sandbox.init.delete(true);
+            network::teardown_sandbox_network(&sandbox_id).await;
+            cleanup_sandbox_dirs(&sandbox_id);
+            return Err(e.into());
+        }
+        // Persist again: the network attachment is part of the spec.
+        if let Some(runtime) = crate::AURAED_RUNTIME.get() {
+            sandbox.save_spec(&runtime.pods_dir().join(&sandbox_id))?;
+        }
         sandboxes.add(sandbox_id.clone(), sandbox)?;
 
         Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id: sandbox_id }))
@@ -325,15 +400,17 @@ impl runtime_service_server::RuntimeService for RuntimeService {
                 warn!("failed to stop tenant of sandbox '{sandbox_id}': {e}");
             }
         }
+        sandbox.abort_port_proxies();
         if sandbox.init.can_kill() {
             // TODO: graceful stop (SIGTERM, then SIGKILL after a timeout)
             sandbox.init.kill(SIGKILL, true).map_err(|e| {
                 RuntimeServiceError::KillError {
-                    sandbox_id,
+                    sandbox_id: sandbox_id.clone(),
                     error: e.to_string(),
                 }
             })?;
         }
+        network::teardown_sandbox_network(&sandbox_id).await;
         Ok(Response::new(StopPodSandboxResponse {}))
     }
 
@@ -358,6 +435,7 @@ impl runtime_service_server::RuntimeService for RuntimeService {
             tenant.cleanup_dirs();
         }
         sandbox.tenants.clear();
+        sandbox.abort_port_proxies();
         // Force removal per the CRI contract: delete kills a still-running
         // init container, then removes the container state and its cgroup.
         sandbox.init.delete(true).map_err(|e| {
@@ -366,6 +444,7 @@ impl runtime_service_server::RuntimeService for RuntimeService {
                 error: e.to_string(),
             }
         })?;
+        network::teardown_sandbox_network(&sandbox_id).await;
         sandboxes.remove(&sandbox_id)?;
         cleanup_sandbox_dirs(&sandbox_id);
         Ok(Response::new(RemovePodSandboxResponse {}))
