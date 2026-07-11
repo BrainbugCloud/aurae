@@ -881,17 +881,22 @@ fn build_tenant_spec(
         }
     }
     // Shared/slave bind mounts only propagate if the rootfs itself is
-    // not private, mirroring containerd's propagation mapping.
+    // not private, mirroring containerd's propagation mapping. The OCI
+    // `rootfsPropagation` field takes the non-recursive names ("shared",
+    // "slave", "private", "unbindable"); youki always applies them with
+    // MS_REC and rejects the `r`-prefixed forms outright, so a bind mount
+    // requesting rshared/rslave must map to "shared"/"slave" here or the
+    // container fails to start.
     let rootfs_propagation = if config.mounts.iter().any(|mount| {
         mount.propagation
             == MountPropagation::PropagationBidirectional as i32
     }) {
-        Some("rshared")
+        Some("shared")
     } else if config.mounts.iter().any(|mount| {
         mount.propagation
             == MountPropagation::PropagationHostToContainer as i32
     }) {
-        Some("rslave")
+        Some("slave")
     } else {
         None
     };
@@ -2058,6 +2063,71 @@ mod tests {
         )
         .expect("tenant spec");
         assert_eq!(built.nonrecursive_ro, vec!["/ro".to_string()]);
+    }
+
+    #[test]
+    fn build_tenant_spec_maps_mount_propagation_to_rootfs_propagation() {
+        let sandbox_config = sandbox_config();
+        let sandbox = SandboxContext {
+            sandbox_id: "sandbox-1",
+            init_pid: 4242,
+            sandbox_config: &sandbox_config,
+        };
+
+        let rootfs_propagation_for = |propagation: MountPropagation| {
+            let mut config = container_config();
+            config.mounts = vec![proto::cri::Mount {
+                container_path: "/data".to_string(),
+                host_path: "/host/data".to_string(),
+                propagation: propagation as i32,
+                ..Default::default()
+            }];
+            build_spec(&sandbox, &config)
+                .expect("tenant spec")
+                .linux()
+                .as_ref()
+                .expect("linux")
+                .rootfs_propagation()
+                .clone()
+        };
+
+        // youki only accepts the non-recursive names and applies MS_REC
+        // itself; the `r`-prefixed forms make it reject the spec and the
+        // container never starts.
+        assert_eq!(
+            rootfs_propagation_for(MountPropagation::PropagationBidirectional)
+                .as_deref(),
+            Some("shared")
+        );
+        assert_eq!(
+            rootfs_propagation_for(
+                MountPropagation::PropagationHostToContainer
+            )
+            .as_deref(),
+            Some("slave")
+        );
+        // Private propagation leaves the rootfs at youki's default.
+        assert_eq!(
+            rootfs_propagation_for(MountPropagation::PropagationPrivate),
+            None
+        );
+
+        // The per-mount option keeps the recursive form youki does accept
+        // as a mount option.
+        let mount = cri_mount_to_oci(&proto::cri::Mount {
+            container_path: "/data".to_string(),
+            host_path: "/host/data".to_string(),
+            propagation: MountPropagation::PropagationBidirectional as i32,
+            ..Default::default()
+        })
+        .expect("bidirectional mount");
+        assert!(
+            mount
+                .options()
+                .as_ref()
+                .expect("options")
+                .contains(&"rshared".to_string())
+        );
     }
 
     #[test]

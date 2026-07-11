@@ -268,6 +268,92 @@ mod tests {
     }
 
     #[test]
+    fn localhost_profile_loads_critest_block_profiles() {
+        // The exact profiles cri-tools writes for its SeccompProfilePath
+        // suite: default action allow, one syscall group denied with errno.
+        let critest_profiles = [
+            (
+                "block-chmod.json",
+                r#"{
+                    "defaultAction": "SCMP_ACT_ALLOW",
+                    "syscalls": [
+                        {
+                            "names": ["chmod", "fchmodat"],
+                            "action": "SCMP_ACT_ERRNO"
+                        }
+                    ]
+                }"#,
+                "chmod",
+            ),
+            (
+                "block-host-name.json",
+                r#"{
+                    "defaultAction": "SCMP_ACT_ALLOW",
+                    "syscalls": [
+                        {
+                            "names": ["sethostname"],
+                            "action": "SCMP_ACT_ERRNO"
+                        }
+                    ]
+                }"#,
+                "sethostname",
+            ),
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, contents, blocked) in critest_profiles {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).expect("write profile");
+            let sc = context_with(SecurityProfile {
+                profile_type: ProfileType::Localhost as i32,
+                // cri-tools passes the absolute profile path verbatim.
+                localhost_ref: path.display().to_string(),
+            });
+            let profile = resolve_seccomp(Some(&sc), false)
+                .expect("resolve")
+                .expect("profile");
+            assert_eq!(
+                profile.default_action(),
+                LinuxSeccompAction::ScmpActAllow
+            );
+            let syscalls = profile.syscalls().as_ref().expect("syscalls");
+            assert_eq!(
+                syscalls[0].action(),
+                LinuxSeccompAction::ScmpActErrno
+            );
+            assert!(
+                syscalls[0].names().iter().any(|name| name == blocked),
+                "profile {name} must deny {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_security_profile_resolves_to_runtime_default() {
+        // cri-tools' "seccomp default" test sends a zero-valued
+        // SecurityProfile, whose default profile_type is RuntimeDefault.
+        let sc = context_with(SecurityProfile::default());
+        let profile = resolve_seccomp(Some(&sc), false)
+            .expect("resolve")
+            .expect("profile");
+        assert_eq!(profile.default_action(), LinuxSeccompAction::ScmpActErrno);
+    }
+
+    #[test]
+    fn privileged_ignores_localhost_profile() {
+        // A privileged container must ignore even an explicit localhost
+        // profile (cri-tools blocks sethostname, then expects it to work).
+        let sc = context_with(SecurityProfile {
+            profile_type: ProfileType::Localhost as i32,
+            localhost_ref: "/does/not/matter.json".to_string(),
+        });
+        assert!(
+            resolve_seccomp(Some(&sc), true).expect("resolve").is_none(),
+            "privileged containers must not load any seccomp profile"
+        );
+    }
+
+    #[test]
     fn legacy_string_profile_paths_resolve() {
         let sc = LinuxContainerSecurityContext {
             seccomp_profile_path: "runtime/default".to_string(),
