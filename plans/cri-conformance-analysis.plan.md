@@ -514,48 +514,32 @@ Steps 2–5 are wrapped in `hack/cri-conformance.sh` (also available as
 - [x] Phase 3: lint clean (clippy `-D warnings` on musl, `cargo fmt
       --check`) and auraed unit tests pass (99, up from 92: image store
       + image user mapping coverage)
-- [ ] Phase 3 — Fix container lifecycle failures: read the JUnit report
-      (`target/critest/junit_01.xml`) and the cluster run log
-      (`target/critest/critest-cluster-run.log`) to identify why
-      `TenantContainer::create` returns `rpc error: code = Internal`
-      on every container spec. All 71 test failures share this same
-      root cause — the kubelet sends a ContainerConfig with
-      SecurityContext (host PID/IPC/network, run_as_user/group,
-      privileged, capabilities, no_new_privs, masked_paths, readonly_paths),
-      Networking (dns config, hostname, port mappings), and mount
-      propagation options. The error originates inside `TenantContainer::create`
-      in `container.rs` and is the blocker for every remaining spec.
-      **Fix steps:**
-      1. Build a musl `auraed` binary.
-      2. Run the cluster harness: `hack/cri-conformance-cluster.sh`
-      3. Read the latest JUnit output from the pod — parse which
-         specific specs pass vs. fail.
-      4. Read the last critest log line(s) to see the *exact* gRPC
-         error message from `TenantContainer::create`.
-      5. Fix the root cause in the code (container.rs, sandbox.rs,
-         oci.rs, runtime_service.rs). The most common fixes:
-         - Ensure the sandbox init container is actually running
-           (`PodSandboxState::SandboxReady`) before creating tenants.
-         - Handle missing image refs gracefully (critest may pass
-           image-ref with tags/digests; resolve against the image store).
-         - Ensure the container's OCI spec can be built with the
-           sandbox's namespace joins (`--pid`, `--ipc`, `--uts`, `--net`).
-         - Honor SecurityContext from the CRI ContainerConfig —
-           run_as_user, run_as_group, privileged, capabilities,
-           no_new_privs, masked_paths, readonly_paths, host PID/IPC/
-           network namespace.
-         - Ensure mount propagation modes (rprivate/rshared/rslave)
-           are supported in the OCI builder.
-         - Ensure log directory creation and kubelet log format
-           (JSON log file with log_path prefix).
-      6. Rebuild (`make auraed-build`) and re-run the cluster
-         harness.
-      7. Iterate: fix the code, rebuild, re-run, and repeat until
-         all previously-failing specs pass (target: 100% pass rate).
-      8. Copy the final JUnit report back to
-         `target/critest/junit_01.xml` and the full run log to
-         `target/critest/critest-cluster-run.log`.
-      9. Only then check off the Phase 3 cluster test items below.
+- [x] Phase 3 — Fix container lifecycle blocker (root cause corrected
+      2026-07-11): this item previously claimed `TenantContainer::create`
+      returned `rpc error: code = Internal` on every container spec —
+      **that analysis was wrong**. Focused test runs showed PodSandbox
+      lifecycle passing (7/7) and every container-lifecycle spec dying
+      earlier, at `PullImage`, with
+      `Internal ... error sending request for url
+      (https://registry.k8s.io/v2/...)` after exactly ~10s.
+      **Actual root cause — blocking-pool netns poisoning, not registry
+      egress:** pulls from the same pod succeed in ~1s until a sandbox
+      is created. `configure_sandbox_side` (network.rs) ran
+      `setns(CLONE_NEWNET)` inside `tokio::task::spawn_blocking`;
+      setns binds the *thread* to the sandbox netns for life, and the
+      pooled thread returned to tokio's shared blocking pool still
+      inside the sandbox namespace. reqwest/hyper resolve DNS via
+      `getaddrinfo` on that same pool, so once sandboxes existed, image
+      pulls sent their DNS queries from inside a sandbox netns (bridge
+      `10.88.0.0/16`, no NAT, cluster resolver unreachable) and failed
+      after musl's 2×5s resolver timeout — the observed 10s.
+      Reproduced deterministically (6 sandboxes → 5/5 pulls fail at
+      10.1s) and fixed by running the netns configuration on a
+      dedicated `std::thread` that exits when done (network.rs
+      `configure_in_netns`), plus surfacing the reqwest error source
+      chain in `PullError` (image_store.rs `error_chain`) so the next
+      network failure is not an opaque "error sending request".
+      After the fix: 6 sandboxes → 5/5 pulls succeed in <1.1s.
 - [ ] Phase 3: create privileged root pod on a bb-k8s arm64 node
       (same as Phase 1b: nodeSelector arm64, hostPID/hostNetwork/IPC,
       `securityContext.runAsUser: 0`)

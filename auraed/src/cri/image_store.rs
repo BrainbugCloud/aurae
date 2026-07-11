@@ -129,7 +129,7 @@ impl ImageStore {
             .await
             .map_err(|e| ImageServiceError::PullError {
                 reference: image_ref.to_string(),
-                error: e.to_string(),
+                error: error_chain(&e),
             })?;
         self.record_pulled(&reference, data).await
     }
@@ -536,6 +536,19 @@ fn open_layer(
         Box::new(file)
     };
     Ok(tar::Archive::new(reader))
+}
+
+/// Flatten an error and its source chain into one line. oci-client wraps
+/// reqwest errors whose Display hides the interesting cause (DNS failure,
+/// TLS, connect timeout) one or two levels down the chain.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    message
 }
 
 pub fn parse_reference(

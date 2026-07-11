@@ -35,7 +35,7 @@ use rtnetlink::{
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -152,13 +152,15 @@ pub async fn setup_sandbox_network(
 /// exist yet; tolerate every already-exists case so concurrent sandbox
 /// creations race benignly.
 async fn ensure_bridge(handle: &Handle) -> Result<(), String> {
-    if link_index(handle, BRIDGE_NAME).await?.is_none() {
-        if let Err(e) =
-            handle.link().add(LinkBridge::new(BRIDGE_NAME).build()).execute().await
-            && !already_exists(&e)
-        {
-            return Err(net_error("bridge add", e));
-        }
+    if link_index(handle, BRIDGE_NAME).await?.is_none()
+        && let Err(e) = handle
+            .link()
+            .add(LinkBridge::new(BRIDGE_NAME).build())
+            .execute()
+            .await
+        && !already_exists(&e)
+    {
+        return Err(net_error("bridge add", e));
     }
     let index = link_index(handle, BRIDGE_NAME)
         .await?
@@ -183,80 +185,101 @@ async fn ensure_bridge(handle: &Handle) -> Result<(), String> {
 
 /// Configure the sandbox side of the veth from inside its network
 /// namespace: rename to eth0, set the pod address, bring lo and eth0 up,
-/// and add the default route via the bridge. Runs on a dedicated thread
-/// because setns(CLONE_NEWNET) binds the calling thread to the namespace.
+/// and add the default route via the bridge.
+///
+/// Runs on a dedicated OS thread that exits when done — NOT on
+/// `spawn_blocking`: setns(CLONE_NEWNET) binds the calling thread to the
+/// sandbox namespace for the rest of its life, and a pooled blocking
+/// thread would return to tokio's shared pool still inside the sandbox
+/// netns. Hyper resolves DNS via getaddrinfo on that same pool, so a
+/// poisoned thread makes later image pulls send their DNS queries from
+/// inside a sandbox, where the node's resolver is unreachable.
 async fn configure_sandbox_side(
     init_pid: i32,
     peer_name: String,
     pod_ip: Ipv4Addr,
 ) -> Result<(), String> {
     let ns_path = PathBuf::from(format!("/proc/{init_pid}/ns/net"));
-    tokio::task::spawn_blocking(move || {
-        let ns = std::fs::File::open(&ns_path)
-            .map_err(|e| net_error("open sandbox netns", e))?;
-        setns(ns.as_fd(), CloneFlags::CLONE_NEWNET)
-            .map_err(|e| net_error("enter sandbox netns", e))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-            .map_err(|e| net_error("netns runtime", e))?;
-        runtime.block_on(async move {
-            let (connection, handle, _) = rtnetlink::new_connection()
-                .map_err(|e| net_error("netlink connect (netns)", e))?;
-            let _conn = tokio::spawn(connection);
-
-            let eth_index = link_index(&handle, &peer_name)
-                .await?
-                .ok_or_else(|| net_error(&peer_name, "missing in netns"))?;
-            handle
-                .link()
-                .set(
-                    LinkUnspec::new_with_index(eth_index)
-                        .name("eth0".to_string())
-                        .build(),
-                )
-                .execute()
-                .await
-                .map_err(|e| net_error("rename eth0", e))?;
-            if let Err(e) = handle
-                .address()
-                .add(eth_index, pod_ip.into(), POD_SUBNET_PREFIX)
-                .execute()
-                .await
-                && !already_exists(&e)
-            {
-                return Err(net_error("pod address", e));
-            }
-            handle
-                .link()
-                .set(LinkUnspec::new_with_index(eth_index).up().build())
-                .execute()
-                .await
-                .map_err(|e| net_error("eth0 up", e))?;
-
-            if let Some(lo_index) = link_index(&handle, "lo").await? {
-                let _ = handle
-                    .link()
-                    .set(LinkUnspec::new_with_index(lo_index).up().build())
-                    .execute()
-                    .await;
-            }
-
-            let route = RouteMessageBuilder::<Ipv4Addr>::new()
-                .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
-                .gateway(GATEWAY)
-                .output_interface(eth_index)
-                .build();
-            if let Err(e) = handle.route().add(route).execute().await
-                && !already_exists(&e)
-            {
-                return Err(net_error("default route", e));
-            }
-            Ok(())
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("sandbox-netns".to_string())
+        .spawn(move || {
+            let _ = tx.send(configure_in_netns(&ns_path, &peer_name, pod_ip));
         })
+        .map_err(|e| net_error("spawn netns thread", e))?;
+    rx.await.map_err(|e| net_error("sandbox netns task", e))?
+}
+
+/// Body of the dedicated netns thread: enter the namespace, then drive
+/// the netlink configuration on a private single-threaded runtime.
+fn configure_in_netns(
+    ns_path: &Path,
+    peer_name: &str,
+    pod_ip: Ipv4Addr,
+) -> Result<(), String> {
+    let ns = std::fs::File::open(ns_path)
+        .map_err(|e| net_error("open sandbox netns", e))?;
+    setns(ns.as_fd(), CloneFlags::CLONE_NEWNET)
+        .map_err(|e| net_error("enter sandbox netns", e))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|e| net_error("netns runtime", e))?;
+    let peer_name = peer_name.to_string();
+    runtime.block_on(async move {
+        let (connection, handle, _) = rtnetlink::new_connection()
+            .map_err(|e| net_error("netlink connect (netns)", e))?;
+        let _conn = tokio::spawn(connection);
+
+        let eth_index = link_index(&handle, &peer_name)
+            .await?
+            .ok_or_else(|| net_error(&peer_name, "missing in netns"))?;
+        handle
+            .link()
+            .set(
+                LinkUnspec::new_with_index(eth_index)
+                    .name("eth0".to_string())
+                    .build(),
+            )
+            .execute()
+            .await
+            .map_err(|e| net_error("rename eth0", e))?;
+        if let Err(e) = handle
+            .address()
+            .add(eth_index, pod_ip.into(), POD_SUBNET_PREFIX)
+            .execute()
+            .await
+            && !already_exists(&e)
+        {
+            return Err(net_error("pod address", e));
+        }
+        handle
+            .link()
+            .set(LinkUnspec::new_with_index(eth_index).up().build())
+            .execute()
+            .await
+            .map_err(|e| net_error("eth0 up", e))?;
+
+        if let Some(lo_index) = link_index(&handle, "lo").await? {
+            let _ = handle
+                .link()
+                .set(LinkUnspec::new_with_index(lo_index).up().build())
+                .execute()
+                .await;
+        }
+
+        let route = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+            .gateway(GATEWAY)
+            .output_interface(eth_index)
+            .build();
+        if let Err(e) = handle.route().add(route).execute().await
+            && !already_exists(&e)
+        {
+            return Err(net_error("default route", e));
+        }
+        Ok(())
     })
-    .await
-    .map_err(|e| net_error("sandbox netns task", e))?
 }
 
 /// Delete the host end of a sandbox's veth pair. Best-effort: the kernel
@@ -307,21 +330,19 @@ pub async fn spawn_host_port_proxies(
         } else {
             mapping.host_ip.clone()
         };
-        let listener = match tokio::net::TcpListener::bind((
-            host_ip.as_str(),
-            host_port,
-        ))
-        .await
-        {
-            Ok(listener) => listener,
-            Err(e) => {
-                warn!(
-                    "sandbox '{sandbox_id}': cannot bind host port \
+        let listener =
+            match tokio::net::TcpListener::bind((host_ip.as_str(), host_port))
+                .await
+            {
+                Ok(listener) => listener,
+                Err(e) => {
+                    warn!(
+                        "sandbox '{sandbox_id}': cannot bind host port \
                      {host_ip}:{host_port}: {e}"
-                );
-                continue;
-            }
-        };
+                    );
+                    continue;
+                }
+            };
         info!(
             "sandbox '{sandbox_id}': forwarding {host_ip}:{host_port} -> \
              {pod_ip}:{container_port}"
@@ -428,7 +449,9 @@ mod tests {
     #[test]
     fn veth_names_fit_ifnamsiz() {
         let name = host_veth_name("0123456789abcdef0123456789abcdef");
-        assert!(name.len() <= 15);
-        assert_eq!(name, "aur0123456789ab");
+        // The peer name is "aurp" + the same suffix, so the host name must
+        // leave one byte of headroom under IFNAMSIZ.
+        assert!(name.len() <= 14);
+        assert_eq!(name, "aur0123456789a");
     }
 }
