@@ -35,8 +35,11 @@ clap = { workspace = true }
 chrono = { workspace = true }
 clone3 = "0.2.3"
 fancy-regex = { workspace = true }
-# CRI container rootfs assembly (image layer tarball extraction)
-flate2 = "1"
+# CRI container rootfs assembly (image layer tarball extraction).
+# The `zlib-rs` feature adds a pure-Rust zlib backend (musl-friendly, no C
+# toolchain) that exposes deflate/inflate dictionary support, which the CRI
+# streaming server needs for SPDY/3.1 header (de)compression.
+flate2 = { version = "1", features = ["zlib-rs"] }
 futures = "0.3.28"
 ipnetwork = "0.21.1"
 iter_tools = "0.24.0"
