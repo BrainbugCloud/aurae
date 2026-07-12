@@ -168,16 +168,25 @@ fn load_localhost_profile(path: &str) -> Result<LinuxSeccomp, String> {
 /// unaffected; but youki drops `linux.seccomp` when adapting the spec for
 /// an exec, so [`super::container::tenant_exec`] applies the filter itself
 /// in an intermediate that runs before youki's tenant machinery. Without
-/// allowing these the exec fails with "failed to mount path as readonly".
-/// They are added only to the exec-path copy of the filter.
-const EXEC_SETUP_SYSCALLS: &[&str] = &["mount", "umount2"];
+/// allowing these the exec fails with "failed to mount path as readonly"
+/// or "as masked". youki masks a *file* path by bind-mounting /dev/null
+/// over it through the new mount API (`open_tree` + `move_mount`), so
+/// those are needed alongside plain `mount`/`umount2`. They are added only
+/// to the exec-path copy of the filter.
+const EXEC_SETUP_SYSCALLS: &[&str] =
+    &["mount", "umount2", "open_tree", "move_mount"];
 
 /// Append an allow rule for youki's tenant-exec setup syscalls to a copy of
 /// the container's profile. A no-op'd allow rule is harmless when the
 /// profile's default action is already allow.
 pub(crate) fn allow_exec_setup_syscalls(seccomp: &mut LinuxSeccomp) {
     let Ok(rule) = LinuxSyscallBuilder::default()
-        .names(EXEC_SETUP_SYSCALLS.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        .names(
+            EXEC_SETUP_SYSCALLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
         .action(LinuxSeccompAction::ScmpActAllow)
         .build()
     else {

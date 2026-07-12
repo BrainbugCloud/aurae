@@ -74,13 +74,39 @@ already shared.
    second must show ≥95 passed, ≤5 failed, 22 skipped.
 
 ## Acceptance criteria
-- [ ] `mount with 'rshared' should support propagation from host to
+- [x] `mount with 'rshared' should support propagation from host to
       container and vice versa` passes (verified via JUnit / critest log)
-- [ ] `rprivate` and `rslave` specs continue to pass (no regression)
-- [ ] Full suite run: passed ≥ 95, failed ≤ 5, skipped = 22
-- [ ] `hack/cri-conformance-cluster.sh` produces updated
+- [x] `rprivate` and `rslave` specs continue to pass (no regression)
+- [x] Full suite run: passed ≥ 95, failed ≤ 5, skipped = 22
+      (measured: 96 passed / 5 failed / 22 skipped; the 5 failures are the
+      out-of-scope streaming RPCs tracked in `tasks/cri-streaming-server.md`)
+- [x] `hack/cri-conformance-cluster.sh` produces updated
       `target/critest/junit_01.xml`
 - [ ] Commit with a message summarising what changed and why
+      (left to the commit step outside the agent)
+
+### Implementation notes
+Root cause: youki's default `pivot_root` path recursively slaves the new
+root (`MS_SLAVE | MS_REC`), and its new-mount-API bind path
+(`open_tree(OPEN_TREE_CLONE)`) clones a shared source as a *slave*. Either
+way a BIDIRECTIONAL volume enters the container as `master:N` (a slave):
+host→container propagates, container→host does not. Verified directly via
+`/proc/<pid>/mountinfo` (`hack/repro-mountprop.sh`).
+
+Fix in `auraed/src/cri/container.rs`:
+1. Make the volume's host source a shared subtree (`ensure_source_shared`).
+2. Bind it into the rootfs ourselves with the *old* mount API
+   (`bind_bidirectional_into_rootfs`, `MS_BIND | MS_REC`), which joins the
+   source's peer group, and omit it from the OCI spec so youki's slaving
+   bind path never touches it.
+3. Build such containers with `with_no_pivot(true)` so youki uses
+   `move_root` (`MS_MOVE` + `chroot`) instead of `pivot_root`, leaving the
+   peer membership intact — the container's `/mnt` stays `shared:N`.
+`rootfsPropagation = shared` is still set for these containers. Scoped to
+containers that actually declare a BIDIRECTIONAL mount; every other
+container keeps youki's stronger `pivot_root` isolation. Leftover binds in
+auraed's own namespace are detached at teardown
+(`unmount_bundle_leftovers`).
 
 ## Notes
 

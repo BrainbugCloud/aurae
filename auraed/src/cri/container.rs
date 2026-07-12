@@ -247,13 +247,35 @@ impl TenantContainer {
                 .map_err(|e| create_error(format!("writing resolv.conf: {e}")))?;
         }
 
-        let TenantOciSpec { spec: oci_spec, nonrecursive_ro } =
-            build_tenant_spec(&sandbox, &config, &exec_config, image, &rootfs)
-                .map_err(|e| create_error(e.to_string()))?;
+        let TenantOciSpec {
+            spec: oci_spec,
+            nonrecursive_ro,
+            bidirectional_mounts,
+        } = build_tenant_spec(
+            &sandbox,
+            &config,
+            &exec_config,
+            image,
+            &rootfs,
+        )
+        .map_err(|e| create_error(e.to_string()))?;
         let config_json = serde_json::to_vec_pretty(&oci_spec)
             .map_err(|e| create_error(e.to_string()))?;
         std::fs::write(bundle.join("config.json"), config_json)
             .map_err(|e| create_error(e.to_string()))?;
+
+        // Bind each BIDIRECTIONAL (rshared) volume into the rootfs here, in
+        // auraed's (the host) mount namespace and before youki clones the
+        // container namespace. The source is first made a shared subtree so
+        // the bind joins its peer group; youki then copies the mount
+        // verbatim (CLONE_NEWNS preserves peer membership) and leaves it
+        // alone — the volume is omitted from the OCI spec — so mount events
+        // propagate in both directions.
+        for (host_path, container_path) in &bidirectional_mounts {
+            ensure_source_shared(host_path).map_err(create_error)?;
+            bind_bidirectional_into_rootfs(&rootfs, host_path, container_path)
+                .map_err(create_error)?;
+        }
 
         // Container stdout/stderr always go to a pipe: either pumped into
         // the kubelet's log file in CRI format, or drained and discarded.
@@ -264,6 +286,16 @@ impl TenantContainer {
             LogSink::stdio_pipe().map_err(|e| create_error(e.to_string()))?;
         let (mut stderr_pump, stderr_fd) =
             LogSink::stdio_pipe().map_err(|e| create_error(e.to_string()))?;
+
+        // A BIDIRECTIONAL (rshared) volume must stay a shared peer of its
+        // host source inside the container for container→host propagation.
+        // youki's default pivot_root path recursively slaves the new root
+        // (MS_SLAVE|MS_REC), which would downgrade the peer mount to a
+        // slave (host→container only). Its no-pivot path uses MS_MOVE +
+        // chroot instead and leaves propagation untouched, so use it when
+        // such a volume is present (and only then, keeping pivot_root's
+        // stronger isolation for every other container).
+        let no_pivot = !bidirectional_mounts.is_empty();
 
         // register_spawn keeps the global SIGCHLD reaper from consuming
         // the init process's exit status before the waiter can record it.
@@ -278,6 +310,7 @@ impl TenantContainer {
                 .with_root_path(pod_dir.clone())?
                 .as_init(&bundle)
                 .with_systemd(false)
+                .with_no_pivot(no_pivot)
                 .build()
             },
             |container: &Container| container.pid(),
@@ -631,11 +664,18 @@ impl TenantContainer {
         if let Some(runtime) = crate::AURAED_RUNTIME.get() {
             let pod_dir = runtime.pods_dir().join(&self.spec.sandbox_id);
             let _ = std::fs::remove_file(record_path(&pod_dir, &self.spec.id));
-            let _ = std::fs::remove_dir_all(tenant_bundle_dir(
+            let bundle = tenant_bundle_dir(
                 &runtime.bundles_dir(),
                 &self.spec.sandbox_id,
                 &self.spec.id,
-            ));
+            );
+            // BIDIRECTIONAL volumes are bound into the rootfs in auraed's
+            // own mount namespace (see `bind_bidirectional_into_rootfs`);
+            // detach any such leftover mounts so `remove_dir_all` does not
+            // trip over a busy mount point. The container's namespace (and
+            // its peer copy) is already gone by the time cleanup runs.
+            unmount_bundle_leftovers(&bundle);
+            let _ = std::fs::remove_dir_all(bundle);
         }
     }
 }
@@ -748,6 +788,12 @@ struct TenantOciSpec {
     /// unset: mounted writable and remounted read-only (top mount only)
     /// after the container is created.
     nonrecursive_ro: Vec<String>,
+    /// BIDIRECTIONAL (rshared) mounts as `(host_path, container_path)`.
+    /// These are deliberately kept out of the OCI spec above and bound into
+    /// the rootfs by auraed itself (see [`bind_bidirectional_into_rootfs`]):
+    /// youki's new-mount-API path downgrades a bind of a shared source to a
+    /// slave, which cannot carry container→host propagation.
+    bidirectional_mounts: Vec<(String, String)>,
 }
 
 /// Render an error together with its full `source()` chain. youki's
@@ -914,7 +960,31 @@ fn build_tenant_spec(
 
     let mut mounts = default_tenant_mounts(privileged);
     let mut nonrecursive_ro = Vec::new();
+    let mut bidirectional_mounts = Vec::new();
     for mount in &config.mounts {
+        // A BIDIRECTIONAL (rshared) mount needs true shared-peer membership
+        // with its host source so events propagate host↔container. youki
+        // sets bind mounts up through open_tree(OPEN_TREE_CLONE), which
+        // downgrades a clone of a shared mount to a slave (host→container
+        // only). Omit it from the OCI spec and bind it ourselves with the
+        // old mount API instead (see `bind_bidirectional_into_rootfs`).
+        if mount.propagation
+            == MountPropagation::PropagationBidirectional as i32
+        {
+            // A recursive readonly mount must be private per the CRI
+            // contract; reject the contradictory combination here, since
+            // the shared cri_mount_to_oci validation is bypassed for
+            // bidirectional mounts.
+            if mount.recursive_read_only {
+                return Err(OciSpecError::Other(format!(
+                    "recursive readonly mount requires private propagation: \
+                     {mount:?}"
+                )));
+            }
+            bidirectional_mounts
+                .push((mount.host_path.clone(), mount.container_path.clone()));
+            continue;
+        }
         mounts.push(cri_mount_to_oci(mount)?);
         if mount.readonly && !mount.recursive_read_only {
             nonrecursive_ro.push(mount.container_path.clone());
@@ -1005,7 +1075,7 @@ fn build_tenant_spec(
         .annotations(config.annotations.clone())
         .linux(linux_builder.build()?)
         .build()?;
-    Ok(TenantOciSpec { spec, nonrecursive_ro })
+    Ok(TenantOciSpec { spec, nonrecursive_ro, bidirectional_mounts })
 }
 
 /// The captured result of a synchronous in-container exec.
@@ -1112,6 +1182,17 @@ fn spawn_tenant_process(
     let Some(seccomp) = process.seccomp.clone() else {
         return build();
     };
+
+    // youki clones the tenant init with CLONE_PARENT, so it becomes a
+    // child of *this* intermediate, not of auraed. When the intermediate
+    // exits below, an un-adopted init would reparent to pid 1 (auraed is
+    // not pid 1 in the CRI Daemon context) and the `waitpid` in
+    // `tenant_exec` would then fail with ECHILD, losing the exit status
+    // and output. Marking auraed a child subreaper keeps the reparented
+    // init on auraed so the exec waiter can still reap it. Process-wide
+    // and idempotent; the direct (no-seccomp) path above needs nothing
+    // since youki clones that init as auraed's own child.
+    let _ = nix::sys::prctl::set_child_subreaper(true);
 
     // Intermediate fork: load the filter, then spawn the tenant under it.
     let (read_fd, write_fd) = nix::unistd::pipe()
@@ -1365,6 +1446,186 @@ fn remount_readonly_nonrecursive(
              failed: {other:?}"
         )),
     }
+}
+
+/// Make `host_path` a shared subtree on the host so a BIDIRECTIONAL
+/// (rshared) bind mount propagates mount events in both directions.
+///
+/// The kernel only carries mount events across a container/host boundary
+/// when the host-side source is a member of a shared peer group. critest's
+/// mount-propagation test hands us a bare directory, which is not even a
+/// mount point, so it is first bind-mounted onto itself and then marked
+/// recursively shared — the same sequence containerd's `ensureShared`,
+/// CRI-O's `ensureSharedMount`, and Docker's `MakeShared` perform via
+/// `mount --make-rshared`. Runs in auraed's own (host) mount namespace, so
+/// no setns/fork dance is needed. Idempotent: an already-shared source is
+/// left untouched.
+fn ensure_source_shared(host_path: &str) -> std::result::Result<(), String> {
+    let (is_mount_point, shared) = mount_state(host_path);
+    if is_mount_point && shared {
+        return Ok(());
+    }
+    let source = std::ffi::CString::new(host_path)
+        .map_err(|e| format!("invalid mount source '{host_path}': {e}"))?;
+    // mount(2) with MS_SHARED requires a mount point; a plain directory
+    // must be bind-mounted onto itself first.
+    if !is_mount_point {
+        let rc = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                source.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REC,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "bind-mounting shared source '{host_path}' onto itself: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let rc = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            source.as_ptr(),
+            std::ptr::null(),
+            libc::MS_SHARED | libc::MS_REC,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "marking mount source '{host_path}' shared: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Bind a BIDIRECTIONAL volume's `host_path` onto `container_path` inside
+/// the container rootfs using the old mount API (`MS_BIND | MS_REC`), which
+/// — unlike youki's `open_tree(OPEN_TREE_CLONE)` path — makes the new mount
+/// a true peer of the (already-shared) source's peer group rather than a
+/// slave. Called before youki clones the container mount namespace, so
+/// `CLONE_NEWNS` copies the mount into the container preserving that peer
+/// membership; with `rootfsPropagation = shared` the container's copy stays
+/// a peer, giving mount-event propagation in both directions.
+fn bind_bidirectional_into_rootfs(
+    rootfs: &Path,
+    host_path: &str,
+    container_path: &str,
+) -> std::result::Result<(), String> {
+    let target = rootfs.join(container_path.trim_start_matches('/'));
+    // The bind target must match the source kind (dir onto dir, file onto
+    // file), matching how youki materializes mount points.
+    let source_is_dir = std::fs::metadata(host_path)
+        .map_err(|e| format!("stat mount source '{host_path}': {e}"))?
+        .is_dir();
+    if source_is_dir {
+        std::fs::create_dir_all(&target).map_err(|e| {
+            format!("creating mount point '{}': {e}", target.display())
+        })?;
+    } else {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("creating mount point parent '{}': {e}", parent.display())
+            })?;
+        }
+        if !target.exists() {
+            let _file = std::fs::File::create(&target).map_err(|e| {
+                format!("creating mount point '{}': {e}", target.display())
+            })?;
+        }
+    }
+    let source = std::ffi::CString::new(host_path)
+        .map_err(|e| format!("invalid mount source '{host_path}': {e}"))?;
+    let dest = std::ffi::CString::new(
+        target.to_str().ok_or_else(|| {
+            format!("non-UTF-8 mount target '{}'", target.display())
+        })?,
+    )
+    .map_err(|e| format!("invalid mount target: {e}"))?;
+    let rc = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            dest.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "bind-mounting bidirectional volume '{host_path}' -> '{}': {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Lazily unmount every mount point at or under `bundle` in auraed's mount
+/// namespace, deepest first. Used at container teardown to detach the
+/// bidirectional-volume binds `bind_bidirectional_into_rootfs` leaves in
+/// auraed's namespace before the bundle directory is removed. Best-effort.
+fn unmount_bundle_leftovers(bundle: &Path) {
+    let Ok(contents) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return;
+    };
+    let prefix = bundle.to_string_lossy();
+    let mut mountpoints: Vec<&str> = contents
+        .lines()
+        .filter_map(|line| {
+            let (head, _) = line.split_once(" - ")?;
+            let mount_point = head.split(' ').nth(4)?;
+            (mount_point == prefix
+                || mount_point.starts_with(&format!("{prefix}/")))
+            .then_some(mount_point)
+        })
+        .collect();
+    // Deepest paths first so child mounts detach before their parents.
+    mountpoints.sort_by(|a, b| b.len().cmp(&a.len()));
+    for mount_point in mountpoints {
+        if let Ok(target) = std::ffi::CString::new(mount_point) {
+            let _ = unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+}
+
+/// Inspect `/proc/self/mountinfo` for `path`, returning whether it is
+/// itself a mount point and whether that mount point is a shared
+/// peer-group member. A mount is shared when its optional fields (between
+/// the mount point and the ` - ` separator) carry a `shared:N` tag.
+fn mount_state(path: &str) -> (bool, bool) {
+    let Ok(contents) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return (false, false);
+    };
+    parse_mount_state(&contents, path)
+}
+
+/// Pure core of [`mount_state`], split out so it can be unit-tested
+/// against a captured mountinfo without touching `/proc`.
+fn parse_mount_state(mountinfo: &str, path: &str) -> (bool, bool) {
+    for line in mountinfo.lines() {
+        // Everything before " - " holds the fixed fields plus the
+        // variable-length optional tags; the mount point is field 5.
+        let Some((head, _)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fields = head.split(' ');
+        let Some(mount_point) = fields.nth(4) else {
+            continue;
+        };
+        if mount_point != path {
+            continue;
+        }
+        // `fields` now yields the optional tags (index 5 onward).
+        let shared = fields.any(|tag| tag.starts_with("shared:"));
+        return (true, shared);
+    }
+    (false, false)
 }
 
 /// True if the cgroup at `cgroup_dir` recorded at least one OOM kill.
@@ -2259,6 +2520,124 @@ mod tests {
                 .as_ref()
                 .expect("options")
                 .contains(&"rshared".to_string())
+        );
+    }
+
+    #[test]
+    fn build_tenant_spec_handles_bidirectional_mounts_outside_the_spec() {
+        let sandbox_config = sandbox_config();
+        let sandbox = SandboxContext {
+            sandbox_id: "sandbox-1",
+            init_pid: 4242,
+            sandbox_config: &sandbox_config,
+        };
+        let mut config = container_config();
+        config.mounts = vec![
+            proto::cri::Mount {
+                container_path: "/data".to_string(),
+                host_path: "/host/shared".to_string(),
+                propagation: MountPropagation::PropagationBidirectional as i32,
+                ..Default::default()
+            },
+            proto::cri::Mount {
+                container_path: "/slave".to_string(),
+                host_path: "/host/slave".to_string(),
+                propagation: MountPropagation::PropagationHostToContainer
+                    as i32,
+                ..Default::default()
+            },
+            proto::cri::Mount {
+                container_path: "/private".to_string(),
+                host_path: "/host/private".to_string(),
+                propagation: MountPropagation::PropagationPrivate as i32,
+                ..Default::default()
+            },
+        ];
+
+        let built = build_tenant_spec(
+            &sandbox,
+            &config,
+            &image_exec_config(),
+            &image_record(),
+            Path::new("/nonexistent-rootfs"),
+        )
+        .expect("tenant spec");
+
+        // The BIDIRECTIONAL mount is bound by auraed, not youki, so it is
+        // collected out-of-band with both paths...
+        assert_eq!(
+            built.bidirectional_mounts,
+            vec![("/host/shared".to_string(), "/data".to_string())]
+        );
+        // ...and kept out of the OCI spec mounts, while the rslave and
+        // rprivate mounts (no regression) remain in it.
+        let oci_destinations: Vec<String> = built
+            .spec
+            .mounts()
+            .as_ref()
+            .expect("mounts")
+            .iter()
+            .map(|mount| mount.destination().display().to_string())
+            .collect();
+        assert!(!oci_destinations.contains(&"/data".to_string()));
+        assert!(oci_destinations.contains(&"/slave".to_string()));
+        assert!(oci_destinations.contains(&"/private".to_string()));
+    }
+
+    #[test]
+    fn build_tenant_spec_rejects_recursive_readonly_bidirectional_mount() {
+        let sandbox_config = sandbox_config();
+        let sandbox = SandboxContext {
+            sandbox_id: "sandbox-1",
+            init_pid: 4242,
+            sandbox_config: &sandbox_config,
+        };
+        let mut config = container_config();
+        config.mounts = vec![proto::cri::Mount {
+            container_path: "/data".to_string(),
+            host_path: "/host/data".to_string(),
+            propagation: MountPropagation::PropagationBidirectional as i32,
+            readonly: true,
+            recursive_read_only: true,
+            ..Default::default()
+        }];
+
+        // A recursive readonly mount must be private; combining it with
+        // bidirectional propagation is a rejected config even though the
+        // volume is handled outside cri_mount_to_oci.
+        assert!(
+            build_tenant_spec(
+                &sandbox,
+                &config,
+                &image_exec_config(),
+                &image_record(),
+                Path::new("/nonexistent-rootfs"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_mount_state_detects_mount_point_and_shared_flag() {
+        let mountinfo = "\
+22 28 0:21 / /proc rw,nosuid,nodev,noexec shared:14 - proc proc rw\n\
+36 35 98:0 /d /host/shared rw,noatime shared:1 master:2 - ext4 /dev/sda rw\n\
+40 35 98:0 /p /host/private rw,noatime - ext4 /dev/sda rw\n";
+
+        // A mount point carrying a `shared:N` optional tag.
+        assert_eq!(
+            parse_mount_state(mountinfo, "/host/shared"),
+            (true, true)
+        );
+        // A mount point without a `shared:` tag (private/slave).
+        assert_eq!(
+            parse_mount_state(mountinfo, "/host/private"),
+            (true, false)
+        );
+        // A bare directory that is not a mount point at all.
+        assert_eq!(
+            parse_mount_state(mountinfo, "/host/not-a-mount"),
+            (false, false)
         );
     }
 
