@@ -86,6 +86,10 @@ pub struct RuntimeService {
     /// Shared with the [`crate::cri::image_service::ImageService`]: pulled
     /// images become container rootfs here.
     images: Arc<ImageStore>,
+    /// Streaming token registry: `Exec`/`Attach`/`PortForward` register a
+    /// request here and return its URL; the SPDY streaming server consumes
+    /// the token when the client connects.
+    streaming: Arc<super::streaming::Streaming>,
 }
 
 impl RuntimeService {
@@ -96,7 +100,22 @@ impl RuntimeService {
         if let Some(runtime) = crate::AURAED_RUNTIME.get() {
             rescan_sandboxes(&runtime.pods_dir(), &mut cache);
         }
-        RuntimeService { sandboxes: Arc::new(Mutex::new(cache)), images }
+        RuntimeService {
+            sandboxes: Arc::new(Mutex::new(cache)),
+            images,
+            streaming: super::streaming::Streaming::new(),
+        }
+    }
+
+    /// The streaming token registry, shared with the SPDY streaming server.
+    pub(crate) fn streaming(&self) -> Arc<super::streaming::Streaming> {
+        self.streaming.clone()
+    }
+
+    /// The sandbox cache, shared with the SPDY streaming server so it can
+    /// resolve containers and pod network namespaces at connect time.
+    pub(crate) fn sandbox_cache(&self) -> Arc<Mutex<SandboxCache>> {
+        self.sandboxes.clone()
     }
 
     /// Poll a container's state (refreshing from disk) until it reports
@@ -810,23 +829,86 @@ impl runtime_service_server::RuntimeService for RuntimeService {
 
     async fn exec(
         &self,
-        _request: Request<ExecRequest>,
+        request: Request<ExecRequest>,
     ) -> Result<Response<ExecResponse>, Status> {
-        Err(Status::unimplemented("Exec is not implemented"))
+        let r = request.into_inner();
+        if r.cmd.is_empty() {
+            return Err(Status::invalid_argument("command is empty"));
+        }
+        // The container must exist and be running; the streaming server
+        // re-checks at connect time, but failing early gives the kubelet a
+        // proper gRPC error instead of a dead URL.
+        {
+            let mut sandboxes = self.sandboxes.lock().await;
+            let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+            tenant.refresh();
+            if tenant.cri_state() != ContainerState::ContainerRunning {
+                return Err(Status::failed_precondition(format!(
+                    "container '{}' is not running",
+                    r.container_id
+                )));
+            }
+        }
+        let spec = super::streaming::StreamSpec::Exec {
+            container_id: r.container_id,
+            cmd: r.cmd,
+            tty: r.tty,
+            stdin: r.stdin,
+            stdout: r.stdout,
+            stderr: r.stderr,
+        };
+        let url = self.streaming.register("exec", spec).ok_or_else(|| {
+            Status::unavailable("streaming server is not available")
+        })?;
+        Ok(Response::new(ExecResponse { url }))
     }
 
     async fn attach(
         &self,
-        _request: Request<AttachRequest>,
+        request: Request<AttachRequest>,
     ) -> Result<Response<AttachResponse>, Status> {
-        Err(Status::unimplemented("Attach is not implemented"))
+        let r = request.into_inner();
+        {
+            let mut sandboxes = self.sandboxes.lock().await;
+            let tenant = sandboxes.get_tenant_mut(&r.container_id)?;
+            tenant.refresh();
+            if tenant.cri_state() != ContainerState::ContainerRunning {
+                return Err(Status::failed_precondition(format!(
+                    "container '{}' is not running",
+                    r.container_id
+                )));
+            }
+        }
+        let spec = super::streaming::StreamSpec::Attach {
+            container_id: r.container_id,
+            tty: r.tty,
+            stdin: r.stdin,
+            stdout: r.stdout,
+            stderr: r.stderr,
+        };
+        let url = self.streaming.register("attach", spec).ok_or_else(|| {
+            Status::unavailable("streaming server is not available")
+        })?;
+        Ok(Response::new(AttachResponse { url }))
     }
 
     async fn port_forward(
         &self,
-        _request: Request<PortForwardRequest>,
+        request: Request<PortForwardRequest>,
     ) -> Result<Response<PortForwardResponse>, Status> {
-        Err(Status::unimplemented("PortForward is not implemented"))
+        let r = request.into_inner();
+        {
+            let mut sandboxes = self.sandboxes.lock().await;
+            let _ = sandboxes.get_mut(&r.pod_sandbox_id)?;
+        }
+        let spec = super::streaming::StreamSpec::PortForward {
+            pod_sandbox_id: r.pod_sandbox_id,
+        };
+        let url =
+            self.streaming.register("portforward", spec).ok_or_else(|| {
+                Status::unavailable("streaming server is not available")
+            })?;
+        Ok(Response::new(PortForwardResponse { url }))
     }
 
     async fn container_stats(

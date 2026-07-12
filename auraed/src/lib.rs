@@ -360,6 +360,36 @@ pub async fn run(
                     "CRI socket is served without mTLS; filesystem permissions are the trust boundary: {}",
                     cri_socket_path.display()
                 );
+
+                // The CRI streaming server (Exec/Attach/PortForward) speaks
+                // SPDY/3.1 over HTTP, which tonic cannot host, so it runs on
+                // its own localhost TCP port next to the gRPC socket. The
+                // streaming RPCs hand out `http://127.0.0.1:<port>/...` URLs
+                // pointing here; the kubelet/critest run on the same node.
+                match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                    Ok(listener) => match listener.local_addr() {
+                        Ok(addr) => {
+                            let streaming = runtime_service.streaming();
+                            streaming.set_base_url(format!("http://{addr}"));
+                            info!(
+                                "CRI streaming server listening on http://{addr}"
+                            );
+                            let _stream_task =
+                                tokio::spawn(crate::cri::streaming::serve(
+                                    listener,
+                                    streaming,
+                                    runtime_service.sandbox_cache(),
+                                ));
+                        }
+                        Err(e) => warn!(
+                            "CRI streaming server local_addr failed: {e}"
+                        ),
+                    },
+                    Err(e) => {
+                        warn!("failed to bind CRI streaming server: {e}")
+                    }
+                }
+
                 let cri_runtime_service_server =
                     RuntimeServiceServer::new(runtime_service.clone());
                 let cri_image_service_server =

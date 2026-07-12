@@ -77,18 +77,18 @@ impl LogSink {
         Ok((receiver, write_fd))
     }
 
-    /// Spawn the task converting one stdio stream into CRI log records
-    /// until the container closes it. The returned handle completes once
-    /// the stream hit EOF and every record landed in the log file —
-    /// callers gate the container's EXITED state on it so a reader that
-    /// polls status never sees an exited container with a half-written
-    /// log.
-    pub fn pump(
-        &self,
+    /// Spawn the task teeing one stdio stream to an `Attach` broadcast tap
+    /// and, when `sink` is set, into the CRI log file. This is the streaming
+    /// superset of [`pump`](Self::pump): raw bytes are broadcast verbatim as
+    /// they arrive (so an attached client sees live output), while the log
+    /// records keep the exact line-oriented format. The returned handle
+    /// completes once the stream hits EOF and every record has been written.
+    pub fn pump_tap(
         mut receiver: pipe::Receiver,
         stream: &'static str,
+        sink: Option<LogSink>,
+        tap: tokio::sync::broadcast::Sender<Vec<u8>>,
     ) -> tokio::task::JoinHandle<()> {
-        let sink = self.clone();
         tokio::spawn(async move {
             let mut buffer = [0u8; 8192];
             let mut pending: Vec<u8> = Vec::new();
@@ -96,18 +96,27 @@ impl LogSink {
                 match receiver.read(&mut buffer).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        pending.extend_from_slice(&buffer[..n]);
-                        while let Some(newline) =
-                            pending.iter().position(|b| *b == b'\n')
-                        {
-                            let line: Vec<u8> =
-                                pending.drain(..=newline).collect();
-                            sink.write_record(stream, true, &line[..newline])
+                        // Raw fan-out to any attached client first; a full ring
+                        // just drops for slow readers (Err = no receivers).
+                        let _ = tap.send(buffer[..n].to_vec());
+                        if let Some(sink) = &sink {
+                            pending.extend_from_slice(&buffer[..n]);
+                            while let Some(newline) =
+                                pending.iter().position(|b| *b == b'\n')
+                            {
+                                let line: Vec<u8> =
+                                    pending.drain(..=newline).collect();
+                                sink.write_record(
+                                    stream,
+                                    true,
+                                    &line[..newline],
+                                )
                                 .await;
-                        }
-                        if pending.len() > MAX_LINE_BYTES {
-                            let partial = std::mem::take(&mut pending);
-                            sink.write_record(stream, false, &partial).await;
+                            }
+                            if pending.len() > MAX_LINE_BYTES {
+                                let partial = std::mem::take(&mut pending);
+                                sink.write_record(stream, false, &partial).await;
+                            }
                         }
                     }
                     Err(e) => {
@@ -116,23 +125,12 @@ impl LogSink {
                     }
                 }
             }
-            if !pending.is_empty() {
+            if let Some(sink) = &sink
+                && !pending.is_empty()
+            {
                 sink.write_record(stream, true, &pending).await;
             }
         })
-    }
-
-    /// Spawn a task discarding a stdio stream (container without a
-    /// configured log path — the pipe still needs a reader).
-    pub fn drain(mut receiver: pipe::Receiver) {
-        let _task = tokio::spawn(async move {
-            let mut buffer = [0u8; 8192];
-            while let Ok(n) = receiver.read(&mut buffer).await {
-                if n == 0 {
-                    break;
-                }
-            }
-        });
     }
 
     async fn write_record(&self, stream: &str, full: bool, content: &[u8]) {
@@ -162,7 +160,8 @@ mod tests {
         let sink = LogSink::open(path.clone()).await.expect("open sink");
 
         let (receiver, write_fd) = LogSink::stdio_pipe().expect("pipe");
-        sink.pump(receiver, "stdout");
+        let (tap, _) = tokio::sync::broadcast::channel(16);
+        let _ = LogSink::pump_tap(receiver, "stdout", Some(sink.clone()), tap);
 
         let mut writer = pipe::Sender::from_owned_fd(write_fd).expect("sender");
         writer.write_all(b"hello\nwor").await.expect("write");

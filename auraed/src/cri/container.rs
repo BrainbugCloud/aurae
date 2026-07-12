@@ -192,6 +192,29 @@ pub struct TenantContainer {
     /// kubelet that reads the log the moment it sees EXITED never races
     /// the final flush (containerd gives the same guarantee).
     logs_flushed: Arc<AtomicBool>,
+    /// Write end of the container's stdin pipe, when the kubelet requested
+    /// `stdin` (needed for `Attach`). Behind a mutex so the single writer is
+    /// shared and can be dropped (closing the container's stdin) on detach.
+    stdin: Option<Arc<tokio::sync::Mutex<Option<tokio::net::unix::pipe::Sender>>>>,
+    /// Broadcast of the container's raw stdout/stderr for `Attach` clients.
+    /// The log pump doubles as the producer; late subscribers see output
+    /// from the moment they attach.
+    stdout_tap: tokio::sync::broadcast::Sender<Vec<u8>>,
+    stderr_tap: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// Flips to `true` once both stdio pumps hit EOF (the container's process
+    /// closed its stdout/stderr), letting an `Attach` client close its
+    /// streams. `Arc` so [`TenantContainer`] stays `Clone`.
+    stdio_closed: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// Clonable handles an [`Attach`](super::streaming) session splices to: the
+/// container's stdin writer and its stdout/stderr broadcasts.
+pub(crate) struct AttachHandles {
+    pub stdin:
+        Option<Arc<tokio::sync::Mutex<Option<tokio::net::unix::pipe::Sender>>>>,
+    pub stdout: tokio::sync::broadcast::Receiver<Vec<u8>>,
+    pub stderr: tokio::sync::broadcast::Receiver<Vec<u8>>,
+    pub closed: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Everything [`TenantContainer::create`] needs from the surrounding
@@ -287,6 +310,30 @@ impl TenantContainer {
         let (mut stderr_pump, stderr_fd) =
             LogSink::stdio_pipe().map_err(|e| create_error(e.to_string()))?;
 
+        // When the kubelet requested stdin (an interactive/attachable
+        // container), keep the write end so `Attach` can feed it; the read
+        // end becomes the container's stdin so a shell blocks awaiting input
+        // instead of seeing immediate EOF.
+        let (stdin_handle, stdin_read_fd) = if config.stdin {
+            let (read_fd, write_fd) = nix::unistd::pipe()
+                .map_err(|e| create_error(format!("stdin pipe: {e}")))?;
+            let sender = tokio::net::unix::pipe::Sender::from_owned_fd(write_fd)
+                .map_err(|e| create_error(format!("stdin sender: {e}")))?;
+            (
+                Some(Arc::new(tokio::sync::Mutex::new(Some(sender)))),
+                Some(read_fd),
+            )
+        } else {
+            (None, None)
+        };
+
+        // Taps for `Attach`: the stdio pumps forward raw bytes here so an
+        // attached client sees output while the log file is still written.
+        let (stdout_tap, _) = tokio::sync::broadcast::channel(1024);
+        let (stderr_tap, _) = tokio::sync::broadcast::channel(1024);
+        let (stdio_closed, _) = tokio::sync::watch::channel(false);
+        let stdio_closed = Arc::new(stdio_closed);
+
         // A BIDIRECTIONAL (rshared) volume must stay a shared peer of its
         // host source inside the container for container→host propagation.
         // youki's default pivot_root path recursively slaves the new root
@@ -301,17 +348,21 @@ impl TenantContainer {
         // the init process's exit status before the waiter can record it.
         let spawned = pid_registry::register_spawn(
             || {
-                ContainerBuilder::new(
+                let mut builder = ContainerBuilder::new(
                     container_id.clone(),
                     SyscallType::default(),
                 )
                 .with_stdout(stdout_fd)
-                .with_stderr(stderr_fd)
-                .with_root_path(pod_dir.clone())?
-                .as_init(&bundle)
-                .with_systemd(false)
-                .with_no_pivot(no_pivot)
-                .build()
+                .with_stderr(stderr_fd);
+                if let Some(stdin_read_fd) = stdin_read_fd {
+                    builder = builder.with_stdin(stdin_read_fd);
+                }
+                builder
+                    .with_root_path(pod_dir.clone())?
+                    .as_init(&bundle)
+                    .with_systemd(false)
+                    .with_no_pivot(no_pivot)
+                    .build()
             },
             |container: &Container| container.pid(),
         );
@@ -348,18 +399,31 @@ impl TenantContainer {
         }
 
         let logs_flushed = Arc::new(AtomicBool::new(log.is_none()));
-        if let Some(sink) = &log {
-            let stdout_task = sink.pump(stdout_pump, "stdout");
-            let stderr_task = sink.pump(stderr_pump, "stderr");
+        // Each stdio stream is teed: raw bytes fan out to the Attach tap and,
+        // when a log path is configured, into the CRI log file. The watcher
+        // gates both the log-flush flag (EXITED visibility) and the
+        // stdio-closed signal (Attach completion) on both pumps finishing.
+        let stdout_task = LogSink::pump_tap(
+            stdout_pump,
+            "stdout",
+            log.clone(),
+            stdout_tap.clone(),
+        );
+        let stderr_task = LogSink::pump_tap(
+            stderr_pump,
+            "stderr",
+            log.clone(),
+            stderr_tap.clone(),
+        );
+        {
             let flushed = logs_flushed.clone();
+            let closed = stdio_closed.clone();
             let _watcher = tokio::spawn(async move {
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
                 flushed.store(true, Ordering::Release);
+                let _ = closed.send(true);
             });
-        } else {
-            LogSink::drain(stdout_pump);
-            LogSink::drain(stderr_pump);
         }
 
         let tenant = TenantContainer {
@@ -377,6 +441,10 @@ impl TenantContainer {
             state: Arc::new(Mutex::new(TenantRuntimeState::default())),
             log,
             logs_flushed,
+            stdin: stdin_handle,
+            stdout_tap,
+            stderr_tap,
+            stdio_closed,
         };
         tenant.save(&pod_dir)?;
 
@@ -417,17 +485,38 @@ impl TenantContainer {
                 record.spec.id
             );
         }
+        // A recovered container has no live stdio (the pumps died with the
+        // previous daemon), so Attach is unavailable until it is recreated:
+        // empty taps, and stdio already reported closed.
+        let (stdout_tap, _) = tokio::sync::broadcast::channel(1);
+        let (stderr_tap, _) = tokio::sync::broadcast::channel(1);
+        let (stdio_closed, _) = tokio::sync::watch::channel(true);
         Ok(TenantContainer {
             spec: record.spec,
             container,
             state: Arc::new(Mutex::new(record.state)),
             log: None,
             logs_flushed: Arc::new(AtomicBool::new(true)),
+            stdin: None,
+            stdout_tap,
+            stderr_tap,
+            stdio_closed: Arc::new(stdio_closed),
         })
     }
 
     pub fn id(&self) -> &str {
         &self.spec.id
+    }
+
+    /// Clonable handles for an `Attach` session: the container's stdin writer
+    /// and fresh subscriptions to its stdout/stderr broadcasts.
+    pub(crate) fn attach_handles(&self) -> AttachHandles {
+        AttachHandles {
+            stdin: self.stdin.clone(),
+            stdout: self.stdout_tap.subscribe(),
+            stderr: self.stderr_tap.subscribe(),
+            closed: self.stdio_closed.subscribe(),
+        }
     }
 
     /// Snapshot of the mutable lifecycle state.
@@ -1159,13 +1248,18 @@ fn spawn_tenant_process(
     pod_dir: PathBuf,
     process: BundleProcess,
     cmd: Vec<String>,
+    stdin_fd: Option<std::os::fd::OwnedFd>,
     stdout_fd: std::os::fd::OwnedFd,
     stderr_fd: std::os::fd::OwnedFd,
 ) -> std::result::Result<Pid, LibcontainerError> {
     let build = move || {
-        ContainerBuilder::new(container_id, SyscallType::default())
+        let mut builder = ContainerBuilder::new(container_id, SyscallType::default())
             .with_stdout(stdout_fd)
-            .with_stderr(stderr_fd)
+            .with_stderr(stderr_fd);
+        if let Some(stdin_fd) = stdin_fd {
+            builder = builder.with_stdin(stdin_fd);
+        }
+        builder
             .with_root_path(pod_dir)?
             .as_tenant()
             .with_detach(true)
@@ -1272,6 +1366,7 @@ pub(crate) async fn tenant_exec(
                     pod_dir,
                     process,
                     cmd,
+                    None,
                     stdout_fd,
                     stderr_fd,
                 )
@@ -1340,6 +1435,94 @@ pub(crate) async fn tenant_exec(
     stderr_task.abort();
 
     Ok(ExecResult { exit_code, stdout, stderr, timed_out })
+}
+
+/// Live stdio of a streaming exec (`Exec` RPC): the process's stdin writer,
+/// its stdout/stderr readers, and a handle resolving to its exit code.
+pub(crate) struct ExecStreams {
+    pub stdin: Option<tokio::net::unix::pipe::Sender>,
+    pub stdout: tokio::net::unix::pipe::Receiver,
+    /// `None` with a TTY, where stderr is merged into stdout.
+    pub stderr: Option<tokio::net::unix::pipe::Receiver>,
+    pub wait: tokio::task::JoinHandle<i32>,
+}
+
+/// Spawn a command inside a running container as a libcontainer tenant
+/// process, returning its live stdio for the CRI streaming server to splice
+/// to the client. Unlike [`tenant_exec`] (the one-shot `ExecSync` path), the
+/// streams are handed back rather than buffered, and the exit code is
+/// delivered through the returned `wait` handle.
+pub(crate) async fn tenant_exec_stream(
+    container_id: String,
+    pod_dir: PathBuf,
+    bundle_dir: PathBuf,
+    cmd: Vec<String>,
+    stdin: bool,
+    tty: bool,
+) -> std::result::Result<ExecStreams, String> {
+    let process = read_bundle_process(&bundle_dir)?;
+
+    let (stdout_recv, stdout_fd) =
+        LogSink::stdio_pipe().map_err(|e| e.to_string())?;
+    // With a TTY there is no separate stderr channel: point the process's
+    // stderr at the same pipe as stdout so the merged output streams as one.
+    let (stderr_recv, stderr_fd) = if tty {
+        let dup = stdout_fd.try_clone().map_err(|e| e.to_string())?;
+        (None, dup)
+    } else {
+        let (recv, fd) = LogSink::stdio_pipe().map_err(|e| e.to_string())?;
+        (Some(recv), fd)
+    };
+    let (stdin_sender, stdin_fd) = if stdin {
+        let (read_fd, write_fd) =
+            nix::unistd::pipe().map_err(|e| format!("exec stdin pipe: {e}"))?;
+        let sender = tokio::net::unix::pipe::Sender::from_owned_fd(write_fd)
+            .map_err(|e| format!("exec stdin sender: {e}"))?;
+        (Some(sender), Some(read_fd))
+    } else {
+        (None, None)
+    };
+
+    let (pid, guard) = tokio::task::spawn_blocking(move || {
+        pid_registry::register_spawn(
+            || {
+                spawn_tenant_process(
+                    container_id,
+                    pod_dir,
+                    process,
+                    cmd,
+                    stdin_fd,
+                    stdout_fd,
+                    stderr_fd,
+                )
+            },
+            |pid: &Pid| Some(*pid),
+        )
+    })
+    .await
+    .map_err(|e| format!("exec spawn task failed: {e}"))?
+    .map_err(|e| format!("failed to exec in container: {e}"))?;
+    let Some(guard) = guard else {
+        return Err("exec process has no pid".to_string());
+    };
+
+    let wait = tokio::task::spawn_blocking(move || {
+        let code = loop {
+            match waitpid(pid, None) {
+                Ok(WaitStatus::Exited(_, code)) => break code,
+                Ok(WaitStatus::Signaled(_, signal, _)) => {
+                    break 128 + signal as i32;
+                }
+                Ok(_) => break 255,
+                Err(Errno::EINTR) => continue,
+                Err(_) => break 255,
+            }
+        };
+        drop(guard);
+        code
+    });
+
+    Ok(ExecStreams { stdin: stdin_sender, stdout: stdout_recv, stderr: stderr_recv, wait })
 }
 
 /// Read one exec stdio stream to EOF.

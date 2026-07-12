@@ -54,6 +54,7 @@ mod network;
 mod sandbox;
 mod sandbox_cache;
 mod seccomp;
+pub(crate) mod streaming;
 
 /// The string to refer to the nested runtime spaces for recursive Auraed
 /// environments. Doubles as the libcontainer id of every pod sandbox's init
