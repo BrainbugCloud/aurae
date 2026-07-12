@@ -1,61 +1,98 @@
-# Fix Remaining CRI Conformance Failures (Phase 3b)
+# Fix remaining CRI conformance: rshared mount propagation
 
 ## Context
 
-CRI conformance run completed on 2026-07-11: **87 passed / 13 failed / 22 skipped**.
-Reports: `target/critest/junit_01.xml` + `target/critest/critest-cluster-run.log`.
+Latest critest run (2026-07-12): **95 passed / 6 failed / 22 skipped**.
+All 6 remaining failures are either streaming RPCs (handled in a separate
+task: `tasks/cri-streaming-server.md`) or a single mount-propagation
+edge case.
 
-### 13 Failures (3 groups)
+### This task's scope
 
-**Security Context (5 failures)** — all produce `rpc error: code = Internal desc = container '<id>' fail` (container creation fails):
-1. `runtime should support Privileged is true` — spec passes `security_context.privileged=true`; we likely don't propagate this to the OCI spec (the container's security context)
-2. `runtime should support adding ALL capabilities` — spec passes extra caps via `security_context.capabilities`; must map to OCI `process.capabilities`
-3. `should support seccomp localhost profile on the container` — container-level seccomp, not sandbox-level; spec sets `seccomp_profile_path: "localhost/path"` on the container config
-4. `should support seccomp default on the container` — same, container-level seccomp with default profile
-5. `runtime should ignore a seccomp profile that blocks setting hostname when privileged` — privileged container should override seccomp restrictions
+**1 failure** at `Container Mount Propagation`:
 
-**Streaming (4 failures)** — all return `UNIMPLEMENTED`:
-6. `exec with tty=false, stdin=false` — ExecSync exists but critest wants the streaming `Exec` endpoint (HTTP via streaming server)
-7. `exec with tty=true, stdin=true` — same
-8. `attach` — streaming Attach
-9. `portforward` — streaming PortForward
+```
+[It] [k8s.io] Container Mount Propagation runtime should support mount propagation
+     [It] mount with 'rshared' should support propagation from host to container
+     and vice versa
+```
 
-**Mount Propagation (4 failures)**:
-10. `mount with 'rprivate' should not support propagation`
-11. `mount with 'rshared' should support propagation host→container and vice versa`
-12. `mount with 'rslave' should support propagation from host to container`
-13. `portforward in host network` (this one is actually Streaming, not mount)
+`rprivate` and `rslave` already pass. Only `rshared` (bidirectional) fails.
 
-### 22 Skipped (expected, not actionable)
-- 9: AppArmor disabled on host (arm64 kernel doesn't support AppArmor)
-- 6: no runtime handler supporting user namespaces
-- 5: generic skip (test infrastructure / optional features)
-- 2: SupplementalGroupsPolicy not supported
+The test creates a container with a Volume whose `Mount.propagation` is
+`BIDIRECTIONAL` (= `rshared`). It then:
+1. Creates a file inside the container at the volume path → the host
+   (test source directory) **must see the file too** (host→container works
+   already with rslave, but rpublic requires the source to be a shared
+   mount first);
+2. Creates a file on the host side → the container **must also see it**
+   (container→host direction).
+
+### What was fixed previously
+
+`372d648 fix(cri): mount propagation and seccomp localhost profile handling`
+plumbed `Mount.propagation` through to the OCI spec so `rprivate`/`rslave`
+work. The `rshared` failure survives because the test's host source path
+is not itself a shared mount — bind-mounting a non-shared source into a
+container with propagation=rshared yields only rslave-equivalent semantics,
+so reverse propagation (host→container via a file the container created
+in the shared subtree) doesn't happen.
+
+The spec for "rshared from host to container and vice versa" means the
+**runtime** must make the bind source a shared subtree before mounting it
+into the container. See containerd's CRI implementation
+(`pkg/cri/server/helpers_linux.go` `ensureShared`): it calls
+`mount --make-rshared <source>` if `findmnt` shows the source isn't
+already shared.
 
 ## Requirements
 
-1. **Quick wins first**: Fix the 5 Security Context failures. Read `auraed/src/cri/oci.rs` and `auraed/src/cri/runtime_service.rs` to find where container-level security context (privileged, capabilities, seccomp) should be applied. Container SecurityContext differs from pod-level: it comes via `ContainerConfig.Linux.SecurityContext`.
+1. In `auraed/src/cri/container.rs`, inside `build_tenant_spec` (or the
+   `CreateContainer` handler if the work is better placed there), when a
+   `Mount` has `propagation == BIDIRECTIONAL`:
+   - Verify the source path is already a shared mount (parse
+     `/proc/self/mountinfo` looking for the source or a covering
+     mount with the `shared:` flag).
+   - If not, call `mount_setattr` or `mount(..., MS_REC | MS_SHARED)`
+     on the source path to make it a shared subtree.
+   - Then apply the bind mount as before, with `MS_REC | MS_SHARED`
+     added to the mount options alongside `rshared`.
 
-2. **Streaming Exec** (minimum viable): Implement the streaming `Exec` RPC so critest's `exec tty=false,stdin=false` passes. This needs a streaming server (HTTP on a second port) — look at how containerd/CRI-O implement it (SPDY/HTTP streaming). Reference the kubelet's streaming protocol. If a full streaming server is too complex for one pass, at minimum implement `Exec` (not Attach/PortForward) since it's needed for liveness/readiness probes.
+2. Keep the existing behaviour for `HOST_TO_CONTAINER` (rslave) and
+   `NONE` (rprivate). Make sure `rprivate` and `rslave` still pass —
+   do not regress existing tests.
 
-3. **Mount propagation**: The previous commit (`372d648`) added mount propagation handling but 4 specs still fail. Check `auraed/src/cri/runtime_service.rs` CreateContainer or `tenant_container.rs` to see how `Mount.propagation` from the ContainerConfig is (not) mapped to OCI mount options (`rshared`, `rslave`, `rprivate`).
+3. Run validation with:
+   ```bash
+   GINKGO_FOCUS="Mount Propagation" ./hack/build-and-critest-loop.sh
+   ```
+   then a full suite run:
+   ```bash
+   ./hack/build-and-critest-loop.sh
+   ```
+   The first must now show 0 failed for the propagation group; the
+   second must show ≥95 passed, ≤5 failed, 22 skipped.
 
-4. **Run conformance after implementing**: After each logical fix (security context, then streaming exec, then mount propagation), run `hack/build-and-critest-loop.sh` to validate progress. This script handles building with the correct environment variables (`LIBCLANG_PATH`, `protoc` on PATH) and runs the cluster conformance harness. Use `GINKGO_FOCUS` to target specific suites during dev:
-   - Security context: `GINKGO_FOCUS="Security Context" ./hack/build-and-critest-loop.sh`
-   - Streaming: `GINKGO_FOCUS="Streaming" ./hack/build-and-critest-loop.sh`
-   - Mount: `GINKGO_FOCUS="Mount Propagation" ./hack/build-and-critest-loop.sh`
-
-## Acceptance Criteria
-- [ ] Security Context: all 5 security context specs pass (Privileged, ALL capabilities, seccomp localhost, seccomp default, seccomp + privileged hostname)
-- [ ] Streaming: at minimum `exec tty=false,stdin=false` passes (the simplest exec case)
-- [ ] Mount propagation: at least `rprivate` passes (the simplest case — just verify mount options are honored)
-- [ ] critest re-run via `hack/cri-conformance-cluster.sh` produces updated JUnit in `target/critest/junit_01.xml`
-- [ ] Plan file updated: `plans/cri-conformance-analysis.plan.md` — check off fixed items, add notes about what remains
-- [ ] No regressions: pass count stays at ≥87, no new failures introduced
+## Acceptance criteria
+- [ ] `mount with 'rshared' should support propagation from host to
+      container and vice versa` passes (verified via JUnit / critest log)
+- [ ] `rprivate` and `rslave` specs continue to pass (no regression)
+- [ ] Full suite run: passed ≥ 95, failed ≤ 5, skipped = 22
+- [ ] `hack/cri-conformance-cluster.sh` produces updated
+      `target/critest/junit_01.xml`
+- [ ] Commit with a message summarising what changed and why
 
 ## Notes
-- Build: `libclang` not on default path; use `export LIBCLANG_PATH="$HOME/.local/libclang/usr/lib/llvm-19/lib"` before `cargo build --target aarch64-unknown-linux-musl -p auraed`
-- The "Internal" error on security context failures likely comes from `TenantContainer::create` or the libcontainer container builder — the container config may have OCI spec issues (e.g., privileged without correct namespace setup, or seccomp profile path that libcontainer can't resolve)
-- Streaming exec in CRI works via a separate HTTP server — cri-tools expects the runtime to return streaming URLs from `Exec`/`Attach`/`PortForward` RPCs. The kubelet then connects to those URLs. Look at the proto: `ExecResponse` returns a `url` string.
-- Mount propagation for OCI mounts maps to `mount.options` — CRI sends `Mount.propagation` as an enum (BIDIRECTIONAL=rshared, HOST_TO_CONTAINER=rslave, NONE=rprivate). Add to the mount options when building the OCI spec for tenant containers.
-- For streaming exec, the simplest approach: tonic doesn't natively support SPDY, but the CRI spec supports HTTP/1.1 upgrade-based streaming. Check if `hyper` + `tokio-tungstenite` or the `streaming` crates can serve the exec endpoint. Alternatively, look at how cri-dockerd / frakti implement it (they're simpler reference implementations).
+
+- Building: `LIBCLANG_PATH` and `protoc` must be on PATH. The
+  `hack/build-and-critest-loop.sh` script already sets both (`libclang`,
+  `~/.local/bin`, `~/.npm-global/bin`).
+- Root cause reference: containerd's `ensureShared` helper, CRI-O's
+  `ensureSharedMount`, and libpod's `MakeReadWrite`. All follow the
+  same pattern: parse mountinfo, `mount --make-rshared` if needed,
+  then bind.
+- Pod memory: now 4Gi request / 8Gi limit (set in
+  `hack/cri-conformance-cluster.sh`). Enough headroom for auraed + nested
+  containers under test.
+- The streaming RPC failures (Exec/Attach/PortForward) are tracked in a
+  separate task: `tasks/cri-streaming-server.md`. Leave them alone.
