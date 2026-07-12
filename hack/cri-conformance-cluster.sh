@@ -135,7 +135,8 @@ spec:
       securityContext:
         privileged: true
       resources:
-        requests: { cpu: "1", memory: 2Gi }
+        requests: { cpu: "1", memory: 4Gi }
+        limits: { memory: 8Gi }
 EOF
 kubectl -n "${NAMESPACE}" wait --for=condition=Ready "pod/${POD_NAME}" --timeout=180s
 
